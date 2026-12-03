@@ -618,28 +618,35 @@ void CheckQuantizedStripePolicy(RunCounts& count)
     mixedLengths.keys.front() = 65536;
     auto ragged = Uniform(8, 1, 0);
     ragged.keys = {8192, 16384, 24576, 32768, 49152, 65536, 65536, 98304};
+    auto mixedQ4 = Uniform(16, 4, 65536);
+    mixedQ4.keys.back() = 65535;
     struct Case {
         Shape shape;
         uint32_t longestStripe;
-        bool allRequestsTuned;
+        Tier expectedFp8;
+        Q4Mode q4Mode = Q4Mode::ParallelRows;
     };
     const Case cases[] = {
-        {Uniform(2, 1, 65536), 4096, false}, // 16 shards per request
-        {Uniform(4, 1, 65536), 8192, true},  // 8 shards per request
-        {Uniform(4, 4, 65536), 8192, false},
-        {Uniform(8, 1, 32768), 8192, false}, // 4 shards per request, same stripe length
-        {Uniform(4, 1, 65535), 8192, false}, // same aligned lengths but different valid key counts
-        {mixedLengths, 8192, false},          // a single 64K request cannot switch the whole batch
-        {ragged, 12288, false},               // the two 64K requests each receive six shards
+        {Uniform(2, 1, 65536), 4096, Tier::ScoreStripe},  // 16 shards per request
+        {Uniform(4, 1, 65536), 8192, Tier::LongDecode},   // 8 shards per request
+        {Uniform(4, 4, 65536), 8192, Tier::ScoreStripe},
+        {Uniform(8, 1, 32768), 8192, Tier::ScoreStripe},  // 4 shards per request, same stripe length
+        {Uniform(4, 1, 65535), 8192, Tier::ScoreStripe},  // same aligned length, different valid keys
+        {mixedLengths, 8192, Tier::ScoreStripe},
+        {ragged, 12288, Tier::LongDecode},                // the two 64K requests each receive six shards
+        {Uniform(16, 4, 65536), 32768, Tier::ScoreStripe}, // 2 shards per request
+        {Uniform(16, 4, 65536), 32768, Tier::LongDecode, Q4Mode::RetainFour},
+        {mixedQ4, 32768, Tier::LongDecode},               // last request has a different valid length
+        {Uniform(32, 4, 65536), 65536, Tier::LongDecode}, // 1 shard per request
     };
     for (const auto& sample : cases) {
         for (bool plainFp8 : {false, true}) {
-            auto cfg = MakeConfig(sample.shape, 32, 1, 2048, 32, Q4Mode::ParallelRows);
+            auto cfg = MakeConfig(sample.shape, 32, 1, 2048, 32, sample.q4Mode);
             cfg.stripePolicy = plainFp8 ? QuantizedStripePolicy<true>() : QuantizedStripePolicy<false>();
 #if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
             const bool expectStripe = sample.longestStripe <= AVSG_TEST_STRIPE_TOPK_MULTIPLIER * cfg.topk;
 #else
-            const bool expectStripe = sample.longestStripe <= 8192 && !(plainFp8 && sample.allRequestsTuned);
+            const bool expectStripe = plainFp8 ? sample.expectedFp8 == Tier::ScoreStripe : sample.longestStripe <= 8192;
 #endif
             CHECK(Verify(sample.shape, cfg, count).front().tier == (expectStripe ? Tier::ScoreStripe : Tier::LongDecode));
         }

@@ -21,7 +21,7 @@ constexpr uint32_t kMaxDecodeRows = 14;
 constexpr uint32_t kDefaultStripeTopkMultiplier = 4;
 struct StripePolicy {
     uint32_t topkMultiplier = kDefaultStripeTopkMultiplier;
-    bool tuneSingleQueryFp8 = false;
+    bool useProfiledFp8Tiers = false;
 };
 
 template <bool PlainFp8> AVSG_SCHED_INLINE StripePolicy QuantizedStripePolicy()
@@ -247,19 +247,25 @@ AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
         }
         ++w.stripes[best].shards;
     }
-    // The tier applies to the whole batch. Only the uniform 64K/eight-shard
-    // FP8 Q=1 batch favored LongDecode; 32K/four shards favored ScoreStripe.
-    constexpr uint32_t profiledTopk = 2048, profiledKeys = 64U * 1024, profiledShards = 8;
-    bool preferLd = c.stripePolicy.tuneSingleQueryFp8 && c.topk == profiledTopk;
+    // A tier applies to the whole batch. Match the measured shape on every
+    // active request using its actual keys and the Cubes assigned above.
+    constexpr uint32_t profiledTopk = 2048, profiledKeys = 64U * 1024;
+    constexpr uint32_t q1LdShards = 8, q4StripeShards = 2;
+    const bool profiledFp8 = c.stripePolicy.useProfiledFp8Tiers && c.topk == profiledTopk;
+    bool allQ1Ld = profiledFp8;
+    bool allQ4Stripe = profiledFp8 && c.q4Mode == Q4Mode::ParallelRows;
+    bool fitsStripeCutoff = true;
     for (uint32_t i = 0; i < w.stripeCount; ++i) {
         const auto& s = w.stripes[i];
+        allQ1Ld = allQ1Ld && s.rows == 1 && s.keys == profiledKeys && s.shards == q1LdShards;
+        allQ4Stripe = allQ4Stripe && s.rows == 4 && s.keys == profiledKeys && s.shards == q4StripeShards;
         const uint64_t longest = Min(uint64_t(s.keys), uint64_t(CeilDiv(s.maxShards, s.shards)) * kStripeKeys);
-        if (longest > uint64_t(c.stripePolicy.topkMultiplier) * c.topk) {
+        fitsStripeCutoff = fitsStripeCutoff && longest <= uint64_t(c.stripePolicy.topkMultiplier) * c.topk;
+        if (!fitsStripeCutoff && !allQ4Stripe) {
             return false;
         }
-        preferLd = preferLd && s.rows == 1 && s.keys == profiledKeys && s.shards == profiledShards;
     }
-    return !preferLd;
+    return !allQ1Ld;
 }
 
 // Split a contiguous set of rows over at most one record per AIV, distributing
