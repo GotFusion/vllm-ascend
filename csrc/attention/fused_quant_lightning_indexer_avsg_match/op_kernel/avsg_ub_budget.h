@@ -28,17 +28,17 @@ AVSG_UB_CONSTEXPR uint64_t RowReservation(uint64_t retainedRows)
 }
 
 // InitVectorScratch, H=32, M=4 rows, two Vector lanes, score tile N=128.
-AVSG_UB_CONSTEXPR uint64_t Fp8VectorScratchBytes()
+AVSG_UB_CONSTEXPR uint64_t VectorScratchBytes(uint64_t qkBytes, bool cubeScales)
 {
     constexpr uint64_t tile = 128, laneRows = 2, bankStride = 512, trunk = 16 * 1024;
-    constexpr uint64_t fixpipe = 2 * laneRows * 32 * tile * sizeof(float);
-    constexpr uint64_t weightsAndQScale = 3 * 2 * laneRows * bankStride;
-    constexpr uint64_t keyScale = 2 * tile * 16 * sizeof(float);
+    const uint64_t fixpipe = 2 * laneRows * 32 * tile * qkBytes;
+    constexpr uint64_t aivWeights = 2 * 2 * laneRows * bankStride;
+    const uint64_t aivScales = cubeScales ? 0 : 2 * tile * 16 * sizeof(float) + 2 * laneRows * bankStride;
     constexpr uint64_t vecScores = 2 * laneRows * tile * sizeof(uint16_t);
     constexpr uint64_t merge = (kTopK + trunk) * sizeof(uint16_t);
     constexpr uint64_t outputs = kTopK * (sizeof(uint32_t) + sizeof(uint16_t)) + 2 * 256;
     constexpr uint64_t topkScratch = kTopkFixedBytes + kTopK * sizeof(uint32_t) + merge;
-    return fixpipe + weightsAndQScale + keyScale + vecScores + merge + outputs + topkScratch;
+    return fixpipe + aivWeights + aivScales + vecScores + merge + outputs + topkScratch;
 }
 
 AVSG_UB_CONSTEXPR uint64_t LdScratchBytes(uint32_t trunk)
@@ -82,9 +82,10 @@ struct UbBudget {
     AVSG_UB_CONSTEXPR bool Fits(uint64_t usable) const { return li <= usable && ld <= usable && match <= usable; }
 };
 
-AVSG_UB_CONSTEXPR UbBudget DecodeUbBudget(uint64_t usable, uint64_t fullPages, uint64_t capacity, uint64_t queries)
+AVSG_UB_CONSTEXPR UbBudget DecodeUbBudget(uint64_t usable, uint64_t fullPages, uint64_t capacity, uint64_t queries,
+                                           uint64_t qkBytes, bool cubeScales)
 {
-    return {Fp8VectorScratchBytes() + RowReservation(queries),
+    return {VectorScratchBytes(qkBytes, cubeScales) + RowReservation(queries),
             Larger(LdPeakBytes(usable, 0), LdPeakBytes(usable, queries)),
             MatchUbBytes(fullPages, capacity, queries)};
 }

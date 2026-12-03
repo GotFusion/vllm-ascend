@@ -43,22 +43,43 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> prepare_avsg_m
     int64_t mask_mode, int64_t cmp_ratio, int64_t selection_topk_block_size, bool clear_mtp_tail)
 {
     using namespace avsg_match;
-    TORCH_CHECK(Fp8DecodeAttrs(quant_mode, topk, mask_mode, cmp_ratio, selection_topk_block_size, clear_mtp_tail),
-                "supported attributes are quant_mode=1, topk=2048, mask_mode=3, cmp_ratio=1, "
+    TORCH_CHECK(SupportedDecodeAttrs(quant_mode, topk, mask_mode, cmp_ratio, selection_topk_block_size, clear_mtp_tail),
+                "supported attributes are quant_mode=1/3/5, topk=2048, mask_mode=3, cmp_ratio=1, "
                 "selection_topk_block_size=1, clear_mtp_tail=True");
-    TORCH_CHECK(!seqused_q && !cmp_residual_k, "seqused_q and cmp_residual_k must be None for FP8 decode");
-    TORCH_CHECK(query.scalar_type() == at::kFloat8_e4m3fn && key.scalar_type() == at::kFloat8_e4m3fn,
-                "query and key must have FP8 E4M3FN dtype");
-    TORCH_CHECK(query.dim() == 3 && query.size(1) == kHeads && query.size(2) == kDim,
-                "query must have shape [T,32,128]");
+    TORCH_CHECK(!seqused_q && !cmp_residual_k, "seqused_q and cmp_residual_k must be None for decode");
+    const bool packed = quant_mode == kMxFp4;
+    if (packed) {
+        for (const auto* tensor : {&query, &key}) {
+            TORCH_CHECK(tensor->scalar_type() == at::kByte || tensor->scalar_type() == at::ScalarType::Float4_e2m1fn_x2,
+                        "MXFP4 expects uint8 or float4_e2m1fn_x2 packed carriers");
+        }
+    } else {
+        TORCH_CHECK(query.scalar_type() == at::kFloat8_e4m3fn && key.scalar_type() == at::kFloat8_e4m3fn,
+                    "query and key must have FP8 E4M3FN dtype");
+    }
+    const int64_t width = packed ? kDim / kPackedElements : kDim;
+    TORCH_CHECK(query.dim() == 3 && query.size(1) == kHeads && query.size(2) == width,
+                "query must have shape [T,32,", width, "]");
     TORCH_CHECK(key.dim() == 4 && key.size(0) > 0 && key.size(1) == kPage &&
-                key.size(2) == 1 && key.size(3) == kDim, "key must have shape [pages,128,1,128]");
+                key.size(2) == 1 && key.size(3) == width, "key must have shape [pages,128,1,", width, "]");
     TORCH_CHECK(weights.scalar_type() == at::kFloat && weights.sizes() == query.sizes().slice(0, 2),
                 "weights must be FP32 [T,32]");
-    TORCH_CHECK(query_dequant_scale.scalar_type() == at::kFloat && query_dequant_scale.sizes() == weights.sizes(),
-                "query_dequant_scale must be FP32 [T,32]");
-    TORCH_CHECK(key_dequant_scale.scalar_type() == at::kFloat && key_dequant_scale.sizes() == key.sizes().slice(0, 3),
-                "key_dequant_scale must be FP32 [pages,128,1]");
+    if (IsMx(quant_mode)) {
+        TORCH_CHECK(query_dequant_scale.scalar_type() == at::kFloat8_e8m0fnu &&
+                    key_dequant_scale.scalar_type() == at::kFloat8_e8m0fnu, "MX scales must have E8M0 dtype");
+        TORCH_CHECK(query_dequant_scale.sizes().equals({query.size(0), kHeads, kMxScalePairs, kPackedElements}) &&
+                    key_dequant_scale.sizes().equals({key.size(0), kPage, 1, kMxScalePairs, kPackedElements}),
+                    "MX scales must have shapes [T,H,D/64,2] and [pages,P,1,D/64,2]");
+        TORCH_CHECK(query_dequant_scale.storage_offset() % kPackedElements == 0 &&
+                    key_dequant_scale.storage_offset() % kPackedElements == 0 &&
+                    key_dequant_scale.stride(0) % kPackedElements == 0,
+                    "MX scale offsets and K scale page strides must be aligned to E8M0 pairs");
+    } else {
+        TORCH_CHECK(query_dequant_scale.scalar_type() == at::kFloat && query_dequant_scale.sizes() == weights.sizes(),
+                    "query_dequant_scale must be FP32 [T,32]");
+        TORCH_CHECK(key_dequant_scale.scalar_type() == at::kFloat &&
+                    key_dequant_scale.sizes() == key.sizes().slice(0, 3), "key_dequant_scale must be FP32 [pages,128,1]");
+    }
 
     for (const auto *tensor : {&cu_seqlens_q, &seqused_k, &block_table,
                                &hot_block_table, &status}) {
@@ -84,7 +105,7 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> prepare_avsg_m
     TORCH_CHECK(status.dim() == 2 && status.size(0) == batch && status.size(1) == 2 * hot_pages * kPage,
                 "status must have shape [B,2*capacity]");
     TORCH_CHECK(key.size(0) <= (int64_t(INT32_MAX) + 1) / kPage, "physical row IDs must fit int32");
-    const auto budget = DecodeUbBudget(k950UsableUbBytes, block_table.size(1), hot_pages * kPage, rows / batch);
+    const auto budget = ModeUbBudget(k950UsableUbBytes, block_table.size(1), hot_pages * kPage, rows / batch, quant_mode);
     TORCH_CHECK(budget.Fits(k950UsableUbBytes), "950DT UB budget exceeded: available=", k950UsableUbBytes,
                 " LI=", budget.li, " LD=", budget.ld, " Match=", budget.match);
     for (const auto *tensor : {&query, &key, &weights, &query_dequant_scale, &key_dequant_scale,

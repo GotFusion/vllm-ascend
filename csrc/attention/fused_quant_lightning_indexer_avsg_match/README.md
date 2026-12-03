@@ -1,4 +1,4 @@
-# FP8 Lightning Indexer V2 with AVSG KVMatch on Ascend 950
+# Quantized Lightning Indexer V2 with AVSG KVMatch on Ascend 950
 
 The operator selects 2,048 tokens per query with quantized Lightning Indexer V2 and resolves them to persistent hot KV slots in one mixed Cube/Vector kernel launch. The caller applies the returned copy plan before consuming the slots. The kernel computes its schedule from the query prefix sums and used key lengths on device.
 
@@ -12,7 +12,7 @@ The matcher probes up to four hash buckets in vector registers and uses the reso
 slots, hits, mapping, counts = torch.ops._C_ascend.npu_fused_quant_lightning_indexer_avsg_match(
     query, key, weights, query_dequant_scale, key_dequant_scale,
     cu_seqlens_q, seqused_k,
-    block_table, hot_block_table, status,
+    block_table, hot_block_table, status, quant_mode=1,
 )
 ```
 
@@ -20,16 +20,18 @@ Use tensors on the same device. The key and key scale can be views with spacing 
 
 | Input | Dtype and shape | Meaning |
 |---|---|---|
-| query, key | FP8 E4M3FN `[T,32,128]`, `[pages,128,1,128]` | TND queries and paged index keys |
+| query, key (modes 1, 3) | FP8 E4M3FN `[T,32,128]`, `[pages,128,1,128]` | TND queries and paged index keys |
+| query, key (mode 5) | `torch.float4_e2m1fn_x2` or packed `torch.uint8`, `[T,32,64]` and `[pages,128,1,64]` | Two E2M1 values per byte, the lower nibble is the even feature |
 | weights | FP32 `[T,32]` | Per-query head weights |
-| query_dequant_scale, key_dequant_scale | FP32 `[T,32]`, `[pages,128,1]` | Per-token, per-head scales |
+| query_dequant_scale, key_dequant_scale (mode 1) | FP32 `[T,32]`, `[pages,128,1]` | Per-token, per-head scales |
+| query_dequant_scale, key_dequant_scale (modes 3, 5) | `torch.float8_e8m0fnu` `[T,32,2,2]`, `[pages,128,1,2,2]` | One scale per 32 adjacent features. Both storage offsets and the K scale page stride must be even in E8M0 elements |
 | cu_seqlens_q | int32 `[B+1]` | Query boundaries `[0,Q,2Q,…,T]` with `T=B*Q` |
 | seqused_k | int32 `[B]` | Valid key length per request, at least `2048+Q-1` under the causal mask |
 | block_table | int32 `[B,full_pages_per_request]` | Physical source page IDs in the key cache |
 | hot_block_table | int32 `[B,C/128]` | Physical destination page IDs for each request's hot KV pool |
 | status | int32 `[B,2*C]`, mutable | Two packed AVSG state words per persistent slot |
 
-This version accepts `quant_mode=1`, `topk=2048`, `mask_mode=3`, `cmp_ratio=1`, `selection_topk_block_size=1` and `clear_mtp_tail=True`. Leave the optional `seqused_q` and `cmp_residual_k` inputs unset.
+Choose `quant_mode=1` for FP8 (default), `5` for MXFP4 or `3` for MXFP8. All three use `topk=2048`, `mask_mode=3`, `cmp_ratio=1`, `selection_topk_block_size=1` and `clear_mtp_tail=True`. Leave the optional `seqused_q` and `cmp_residual_k` inputs unset.
 
 For Q=1 use C=4,096 or 8,192 slots per request. For Q=4 use C=8,192 so all four top-k sets fit even when disjoint. Page size is 128. The valid prefix must fit its block table and the 24-bit logical token field. The page IDs for referenced source and destination rows must be valid for the corresponding storage, with physical row addresses representable as int32.
 
@@ -44,7 +46,7 @@ For example, use `hot_block_table[b,slot//128]*128 + slot%128` to translate a re
 
 ## Validation
 
-The Ascend 950 package includes the operator through the normal vLLM Ascend custom-op build. The nightly test requires the upstream `cann_ops_transformer` FP8 V2 indexer and the recipes `custom::npu_avsg_match` reference. It compares slots, hits, valid copy pairs, counts and both persistent state words, then replays the physical transfers on CPU with non-identity page tables. It covers the six 4K/8K benchmark shapes, ragged lengths, short prefixes, more requests than Cube groups, and invalid lengths. A targeted test seeds the hash and lifetime fields to check empty-slot priority and repeated aging against the expected complete state. Run it against a built extension on an idle device.
+The Ascend 950 package includes the operator through the normal vLLM Ascend custom-op build. The nightly test requires the upstream `cann_ops_transformer` V2 indexer and the recipes `custom::npu_avsg_match` reference. It compares slots, hits, valid copy pairs, counts and both persistent state words, then replays the physical transfers on CPU with non-identity page tables. Each mode exercises the six 4K/8K benchmark shapes and compares interleaved pages at a nonzero offset using the same views for both calls. FP8 tests also cover ragged lengths, short prefixes, more requests than Cube groups, and invalid lengths. A targeted test seeds the hash and lifetime fields to check empty-slot priority and repeated aging against the expected complete state. Run it against a built extension on an idle device.
 
 ```sh
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_fused_quant_lightning_indexer_avsg_match.py

@@ -22,6 +22,11 @@ TOPK = 2048
 HEADS = 32
 DIM = 128
 TOKEN_MASK = 0xFFFFFF
+FP8 = 1
+MXFP8 = 3
+MXFP4 = 5
+E8M0_BIAS = 127
+QUANT_MODES = [pytest.param(FP8, id="fp8"), pytest.param(MXFP4, id="mxfp4"), pytest.param(MXFP8, id="mxfp8")]
 CASES = [(1, 1, 4096), (8, 1, 4096), (1, 1, 8192), (8, 1, 8192), (1, 4, 8192), (8, 4, 8192)]
 
 pytestmark = [
@@ -42,12 +47,28 @@ def physical_rows(pages, logical):
     return pages[logical // PAGE].long() * PAGE + logical % PAGE
 
 
+def quant_data(shape, mode, generator, dtype=torch.float32):
+    if mode == MXFP4:
+        # E2M1 encodes every 4-bit pattern. CANN consumes the even feature's nibble first.
+        codes = torch.randint(16, shape, generator=generator, dtype=torch.uint8)
+        return codes[..., 0::2] | (codes[..., 1::2] << 4)
+    return torch.randn(shape, generator=generator, dtype=dtype).to(torch.float8_e4m3fn)
+
+
+def scale_data(shape, mode, generator):
+    if mode == FP8:
+        return 0.9 + 0.2 * torch.rand(shape, generator=generator)
+    # Two E8M0 exponents per 64 input features. Each applies to 32 adjacent features.
+    return torch.randint(E8M0_BIAS - 1, E8M0_BIAS + 2, (*shape, DIM // 64, 2), generator=generator, dtype=torch.uint8)
+
+
 class Case:
-    def __init__(self, batch, lanes, capacity, length, steps, *, key_lengths=None):
+    def __init__(self, batch, lanes, capacity, length, steps, *, key_lengths=None, quant_mode=FP8):
         self.batch = batch
         self.lanes = lanes
         self.capacity = capacity
         self.length = length
+        self.quant_mode = quant_mode
         self.fused = load_fused()
         generator = torch.Generator().manual_seed(1024)
         pages = batch * ((length + PAGE - 1) // PAGE)
@@ -62,20 +83,19 @@ class Case:
         self.k_lens = torch.tensor(self.key_lengths, dtype=torch.int32, device="npu")
         self.status = torch.full((batch, 2 * capacity), -1, dtype=torch.int32, device="npu")
 
-        key = torch.randn((pages, PAGE, 1, DIM), generator=generator, dtype=torch.bfloat16)
-        self.key = key.to(torch.float8_e4m3fn).npu()
-        key_scale = 0.9 + 0.2 * torch.rand((pages, PAGE, 1), generator=generator)
+        self.key = quant_data((pages, PAGE, 1, DIM), quant_mode, generator, dtype=torch.bfloat16).npu()
+        key_scale = scale_data((pages, PAGE, 1), quant_mode, generator)
         # Ensure the MTP tail is selected so clearing uncommitted rows is observable.
+        tail_scale = 32.0 if quant_mode == FP8 else E8M0_BIAS + 5
         for b, k_len in enumerate(self.key_lengths):
             tail = torch.arange(k_len - lanes, k_len)
-            key_scale[self.full_pages[b, tail // PAGE].long(), tail % PAGE, :] = 32.0
-        self.key_scale = key_scale.npu()
+            key_scale[self.full_pages[b, tail // PAGE].long(), tail % PAGE, :] = tail_scale
+        scale_dtype = torch.float32 if quant_mode == FP8 else torch.float8_e8m0fnu
+        self.key_scale = key_scale.view(scale_dtype).npu()
         shape = (batch * lanes, HEADS)
-        self.query_scale = (0.9 + 0.2 * torch.rand(shape, generator=generator)).npu()
+        self.query_scale = scale_data(shape, quant_mode, generator).view(scale_dtype).npu()
         self.weights = (0.5 + torch.rand(shape, generator=generator)).npu()
-        self.queries = [
-            torch.randn((*shape, DIM), generator=generator).to(torch.float8_e4m3fn).npu() for _ in range(steps)
-        ]
+        self.queries = [quant_data((*shape, DIM), quant_mode, generator).npu() for _ in range(steps)]
 
     def run(self, query, query_lengths=None):
         return self.fused(
@@ -89,6 +109,7 @@ class Case:
             self.full_table,
             self.hot_table,
             self.status,
+            self.quant_mode,
         )
 
     def reference(self, query):
@@ -106,7 +127,7 @@ class Case:
             cmp_ratio=1,
         )
         metadata = ops.quant_lightning_indexer_metadata(
-            HEADS, 1, DIM, TOPK, 1, batch_size=self.batch, max_seqlen_k=max(self.key_lengths), **common
+            HEADS, 1, DIM, TOPK, self.quant_mode, batch_size=self.batch, max_seqlen_k=max(self.key_lengths), **common
         )
         indices, _ = ops.quant_lightning_indexer(
             query,
@@ -115,7 +136,7 @@ class Case:
             self.query_scale,
             self.key_scale,
             TOPK,
-            1,
+            self.quant_mode,
             block_table=self.full_table,
             metadata=metadata,
             return_value=0,
@@ -123,14 +144,17 @@ class Case:
         )
         return indices
 
+    def expected_match(self, ordered):
+        return cpu_avsg_match(
+            ordered, self.status.cpu(), self.full_pages, self.hot_pages, self.q_prefix.cpu(), self.key_lengths, PAGE
+        )
+
 
 def check_step(case, query, memory, match_state=None):
     ids = case.reference(query)
     ordered = ids.cpu()
     expected = ordered.long().reshape(case.batch, case.lanes, TOPK)
-    cpu_reference = cpu_avsg_match(
-        ordered, case.status.cpu(), case.full_pages, case.hot_pages, case.q_prefix.cpu(), case.key_lengths, PAGE
-    )
+    cpu_reference = case.expected_match(ordered)
     slots, hits, plan, counts = (output.cpu() for output in case.run(query))
     if match_state is not None:
         # Original AVSG overwrites IDs with slots and only defines the valid prefix of each copy plan.
@@ -190,10 +214,11 @@ def check_step(case, query, memory, match_state=None):
 
 
 @pytest.mark.parametrize(("batch", "lanes", "capacity"), CASES)
-def test_persistent_match(batch, lanes, capacity):
+@pytest.mark.parametrize("quant_mode", QUANT_MODES)
+def test_persistent_match(batch, lanes, capacity, quant_mode):
     if not hasattr(torch.ops.custom, "npu_avsg_match"):
         import_module("custom_ops")
-    case = Case(batch, lanes, capacity, length=64 * 1024, steps=3)
+    case = Case(batch, lanes, capacity, length=64 * 1024, steps=3, quant_mode=quant_mode)
     match_state = case.status.clone()
     memory = torch.full((batch * capacity,), -1, dtype=torch.long)
     for step in (0, 0, 1, 2, 0):
@@ -225,14 +250,19 @@ def test_single_query_rollback_clears_resident_tail(capacity):
 
 
 @pytest.mark.parametrize(("batch", "lanes", "capacity"), [(1, 1, 4096), (8, 4, 8192)])
-def test_strided_pages_match_contiguous_outputs_and_state(batch, lanes, capacity):
-    case = Case(batch, lanes, capacity, length=16 * 1024, steps=2)
+@pytest.mark.parametrize("quant_mode", QUANT_MODES)
+def test_strided_pages_match_contiguous_outputs_and_state(batch, lanes, capacity, quant_mode):
+    case = Case(batch, lanes, capacity, length=16 * 1024, steps=2, quant_mode=quant_mode)
     contiguous = case.key, case.key_scale
 
     def interleave_pages(tensor):
-        storage = tensor.new_empty((2 * tensor.size(0) + 1, *tensor.shape[1:]))
+        # Initialize padding with distinguishable bytes, then address every other page at offset one.
+        raw = tensor.view(torch.uint8)
+        storage = raw.new_full((2 * raw.size(0) + 1, *raw.shape[1:]), 0)
         view = storage[1::2]
-        view.copy_(tensor)
+        view.copy_(raw)
+        view = view.view(tensor.dtype)
+        assert view.storage_offset() == tensor.stride(0) and view.stride(0) == 2 * tensor.stride(0)
         return view
 
     strided = tuple(interleave_pages(t) for t in contiguous)
@@ -242,13 +272,26 @@ def test_strided_pages_match_contiguous_outputs_and_state(batch, lanes, capacity
         case.status.fill_(-1)
         steps = []
         for query in case.queries:
+            # Feed the same offset, page strides and packed dtype to the official V2 call and the fused call.
+            gold = case.expected_match(case.reference(query).cpu())
             outputs = case.run(query)
-            steps.append([value.cpu() for value in (*outputs, case.status)])
+            actual = [value.cpu() for value in (*outputs, case.status)]
+            for value, reference in zip(actual, gold):
+                torch.testing.assert_close(value, reference)
+            steps.append(actual)
         return steps
 
-    for expected, actual in zip(replay(contiguous), replay(strided)):
-        for expected_value, actual_value in zip(expected, actual):
-            torch.testing.assert_close(actual_value, expected_value)
+    baseline = replay(contiguous)
+    layouts = [strided]
+    if quant_mode == MXFP4:
+        # Both Torch carriers represent the same packed bytes. The adapter doubles D and the K page stride for ACL.
+        layouts.append((strided[0].view(torch.float4_e2m1fn_x2), strided[1]))
+    for key, scale in layouts:
+        if quant_mode == MXFP4:
+            case.queries = [query.view(key.dtype) for query in case.queries]
+        for expected, actual in zip(baseline, replay((key, scale))):
+            for expected_value, actual_value in zip(expected, actual):
+                torch.testing.assert_close(actual_value, expected_value)
 
 
 @pytest.mark.parametrize("position", [0, 1, -1], ids=["start", "interior", "end"])

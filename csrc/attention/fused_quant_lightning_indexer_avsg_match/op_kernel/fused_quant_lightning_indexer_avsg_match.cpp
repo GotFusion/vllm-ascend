@@ -13,10 +13,13 @@ using QLIV2TilingData = FusedQuantLightningIndexerAvsgMatchTilingData;
 
 namespace {
 using namespace AscendC;
+template <typename Input, typename QK, typename Descale, int Mode>
 using Indexer = QLIV2Kernel::QLIV2Preload<
-    QLIV2Common::QLIV2Type<fp8_e4m3fn_t, fp8_e4m3fn_t, float, uint16_t, int32_t, true,
-                           QLIV2Common::LI_LAYOUT::TND, QLIV2Common::LI_LAYOUT::PA_BBND, float, float,
-                           QLIV2Common::QUANT_MODE_FP8>>;
+    QLIV2Common::QLIV2Type<Input, Input, QK, uint16_t, int32_t, true, QLIV2Common::LI_LAYOUT::TND,
+                           QLIV2Common::LI_LAYOUT::PA_BBND, Descale, float, Mode>>;
+using Fp8 = Indexer<fp8_e4m3fn_t, float, float, QLIV2Common::QUANT_MODE_FP8>;
+using MxFp4 = Indexer<fp4x2_e2m1_t, bfloat16_t, fp8_e8m0_t, QLIV2Common::QUANT_MODE_MXFP4>;
+using MxFp8 = Indexer<fp8_e4m3fn_t, float, fp8_e8m0_t, QLIV2Common::QUANT_MODE_MXFP8>;
 using Lengths = avsg_v2::SequenceLengths<const __gm__ int32_t*>;
 
 constexpr uint32_t EMPTY_AVSG_TOKEN = 0x00ffffffU;
@@ -84,7 +87,8 @@ struct CollectRequests {
     }
 };
 
-__aicore__ inline void RunFp8(
+template <typename LiKernel>
+__aicore__ inline void RunQuantized(
     GM_ADDR query, GM_ADDR key, GM_ADDR weights, GM_ADDR queryScale, GM_ADDR keyScale,
     GM_ADDR queryBoundaries, GM_ADDR keyLengths, GM_ADDR fullBlockTable, GM_ADDR hotBlockTable, GM_ADDR status,
     GM_ADDR usedQueryRows, GM_ADDR keyResidual, GM_ADDR slots, GM_ADDR hits, GM_ADDR copyMapping, GM_ADDR copyCount,
@@ -135,7 +139,7 @@ __aicore__ inline void RunFp8(
         }
     }
     {
-        Indexer indexer;
+        LiKernel indexer;
         indexer.Init(query, key, weights, queryScale, keyScale, queryBoundaries, usedQueryRows, keyLengths,
                      keyResidual, fullBlockTable, sparseIndices, liWorkspace, &shape, &pipe, plan, retained);
         indexer.Process();
@@ -178,7 +182,16 @@ extern "C" __global__ __aicore__ void fused_quant_lightning_indexer_avsg_match(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     GET_TILING_DATA_WITH_STRUCT(FusedQuantLightningIndexerAvsgMatchTilingData, shape, tiling);
     if (TILING_KEY_IS(1112)) {
-        RunFp8(query, key, weights, queryScale, keyScale, queryBoundaries, keyLengths, fullBlockTable, hotBlockTable,
-               status, usedQueryRows, keyResidual, slots, hits, copyMapping, copyCount, statusOut, workspace, shape);
+        RunQuantized<Fp8>(query, key, weights, queryScale, keyScale, queryBoundaries, keyLengths, fullBlockTable,
+                          hotBlockTable, status, usedQueryRows, keyResidual, slots, hits, copyMapping, copyCount,
+                          statusOut, workspace, shape);
+    } else if (TILING_KEY_IS(5112)) {
+        RunQuantized<MxFp4>(query, key, weights, queryScale, keyScale, queryBoundaries, keyLengths, fullBlockTable,
+                            hotBlockTable, status, usedQueryRows, keyResidual, slots, hits, copyMapping, copyCount,
+                            statusOut, workspace, shape);
+    } else if (TILING_KEY_IS(3112)) {
+        RunQuantized<MxFp8>(query, key, weights, queryScale, keyScale, queryBoundaries, keyLengths, fullBlockTable,
+                            hotBlockTable, status, usedQueryRows, keyResidual, slots, hits, copyMapping, copyCount,
+                            statusOut, workspace, shape);
     }
 }

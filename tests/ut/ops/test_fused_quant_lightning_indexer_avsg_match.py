@@ -16,14 +16,21 @@ def prepare_outputs(tmp_path_factory):
     source = build / "meta.cpp"
     source.write_text(
         '#include "avsg_match_outputs.h"\n'
+        '#include "avsg_acl_tensor_wrapper.h"\n'
         "#include <torch/library.h>\n"
-        "auto ub_budget(int64_t usable, int64_t pages, int64_t capacity, int64_t q) {\n"
-        "    auto budget = avsg_match::DecodeUbBudget(usable, pages, capacity, q);\n"
+        "auto ub_budget(int64_t usable, int64_t pages, int64_t capacity, int64_t q, int64_t mode) {\n"
+        "    auto budget = avsg_match::ModeUbBudget(usable, pages, capacity, q, mode);\n"
         "    return std::make_tuple(int64_t(budget.li), int64_t(budget.ld), int64_t(budget.match),\n"
         "                           int64_t(avsg_match::LdTrunkElements(usable, q)), budget.Fits(usable));\n"
         "}\n"
+        "auto packed_layout(const at::Tensor& t) {\n"
+        "    vllm_ascend::avsg::PackedFp4Tensor v(t);\n"
+        "    return std::make_tuple(std::vector<int64_t>(v.sizes.begin(), v.sizes.end()),\n"
+        "        std::vector<int64_t>(v.strides.begin(), v.strides.end()), v.offset, v.storageElements);\n"
+        "}\n"
         "TORCH_LIBRARY(avsg_meta_ut, m) {\n"
         '    m.def("ub_budget", &ub_budget);\n'
+        '    m.def("packed_layout", &packed_layout);\n'
         "    m.def(vllm_ascend::avsg::kFusedQuantIndexerMatchSchema, &vllm_ascend::avsg::prepare_avsg_match_outputs);\n"
         "}\n"
     )
@@ -101,9 +108,7 @@ def test_avsg_rejects_four_queries_in_4k(prepare_outputs):
     "kwargs",
     [
         {"quant_mode": 2},
-        {"quant_mode": 3},
         {"quant_mode": 4},
-        {"quant_mode": 5},
         {"topk": 1024},
         {"mask_mode": 0},
         {"cmp_ratio": 4},
@@ -181,13 +186,95 @@ def test_status_alias_on_paged_scale(prepare_outputs):
 @pytest.mark.parametrize(("q", "li_peak", "ld_trunk"), [(1, 195360, 25088), (4, 219936, 22016)])
 def test_actual_950dt_ub_budget(prepare_outputs, q, li_peak, ld_trunk):
     budget = torch.ops.avsg_meta_ut.ub_budget
-    li, ld, match, trunk, fits = budget(253952, 512, 8192, q)
+    li, ld, match, trunk, fits = budget(253952, 512, 8192, q, 1)
     assert li == li_peak and ld == 253728 and trunk == ld_trunk
     assert fits and match < 253952
-    assert not budget(li_peak - 32, 512, 8192, q)[-1]
-    assert budget(li_peak, 512, 8192, q)[-1]
-    assert not budget(253952, 32768, 8192, q)[-1]
-    assert budget(32768, 512, 8192, q)[3] == 0
+    assert not budget(li_peak - 32, 512, 8192, q, 1)[-1]
+    assert budget(li_peak, 512, 8192, q, 1)[-1]
+    assert not budget(253952, 32768, 8192, q, 1)[-1]
+    assert budget(32768, 512, 8192, q, 1)[3] == 0
+    # MX loads both scales on Cube. MXFP4 also halves the Fixpipe buffer.
+    assert budget(253952, 512, 8192, q, 3)[0] == li_peak - 18432
+    assert budget(253952, 512, 8192, q, 5)[0] == li_peak - 18432 - 32768
+
+
+def mx_inputs(mode, *, carrier=None, batch=1, queries=1, capacity=8192):
+    inputs = meta_inputs(batch, queries, capacity)
+    rows = batch * queries
+    pages = inputs[1].shape[0]
+    if mode == 5:
+        dtype = carrier if carrier is not None else torch.uint8
+        inputs[0] = torch.empty(rows, 32, 64, dtype=dtype, device="meta")
+        inputs[1] = torch.empty(pages, 128, 1, 64, dtype=dtype, device="meta")
+    inputs[3] = torch.empty(rows, 32, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
+    inputs[4] = torch.empty(pages, 128, 1, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
+    return inputs
+
+
+@pytest.mark.parametrize(("mode", "carrier"), [(3, None), (5, torch.uint8), (5, torch.float4_e2m1fn_x2)])
+@pytest.mark.parametrize("batch", [1, 8])
+@pytest.mark.parametrize(("queries", "capacity"), [(1, 4096), (1, 8192), (4, 8192)])
+def test_mx_decode_shapes(prepare_outputs, mode, carrier, batch, queries, capacity):
+    inputs = mx_inputs(mode, carrier=carrier, batch=batch, queries=queries, capacity=capacity)
+    for index in (1, 4):
+        pages, *page = inputs[index].shape
+        inputs[index] = inputs[index].new_empty((pages * 2 + 1, *page))[1::2]
+    slots, hits, mapping, counts = prepare_outputs(*inputs, mode)
+    assert slots.shape == (batch * queries, 1, 2048) and mapping.shape == (*slots.shape, 2)
+    assert hits.shape == (batch,) and counts.shape == (batch * queries, 1)
+    assert all(t.dtype == torch.int32 for t in (slots, hits, mapping, counts))
+
+
+@pytest.mark.parametrize(("mode", "carrier"), [(3, None), (5, torch.uint8)])
+@pytest.mark.parametrize(
+    ("index", "change", "error"),
+    [
+        (0, lambda t: t[..., :-1], "query must have shape"),
+        (1, lambda t: t[..., :-1], "key must have shape"),
+        (2, lambda t: t.to(torch.float16), "weights"),
+        (3, lambda t: t.to(torch.float32), "E8M0 dtype"),
+        (4, lambda t: t.flatten(-2), "MX scales must have shapes"),
+        (3, lambda t: t.new_empty(t.numel() + 1)[1:].reshape(t.shape), "aligned to E8M0 pairs"),
+        (4, lambda t: t.new_empty(t.numel() + 1)[1:].reshape(t.shape), "aligned to E8M0 pairs"),
+        (
+            4,
+            lambda t: t.new_empty(t.shape[0] * 513).as_strided(t.shape, (513, 4, 4, 2, 1)),
+            "aligned to E8M0 pairs",
+        ),
+    ],
+)
+def test_mx_invalid_layout(prepare_outputs, mode, carrier, index, change, error):
+    inputs = mx_inputs(mode, carrier=carrier)
+    inputs[index] = change(inputs[index])
+    with pytest.raises(RuntimeError, match=error):
+        prepare_outputs(*inputs, mode)
+
+
+@pytest.mark.parametrize(("mode", "dtype", "error"), [(3, torch.uint8, "FP8"), (5, torch.float8_e4m3fn, "MXFP4")])
+def test_mx_input_dtype(prepare_outputs, mode, dtype, error):
+    inputs = mx_inputs(mode)
+    inputs[0] = inputs[0].to(dtype)
+    with pytest.raises(RuntimeError, match=error):
+        prepare_outputs(*inputs, mode)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float4_e2m1fn_x2])
+def test_packed_descriptor_preserves_nibbles(prepare_outputs, dtype):
+    backing = torch.arange(7 * 128 * 64, dtype=torch.int32).byte().view(7, 128, 1, 64)
+    view = backing.view(dtype)[1::2]
+    sizes, strides, offset, storage_elements = torch.ops.avsg_meta_ut.packed_layout(view)
+    assert sizes == [view.size(0), 128, 1, 128]
+    assert strides == [2 * s for s in view.stride()[:-1]] + [1]
+    assert offset == 2 * view.storage_offset()
+    assert storage_elements == 2 * backing.untyped_storage().nbytes()
+    for page in (0, view.size(0) - 1):
+        for token in (0, 127):
+            for d in (0, 1, 126, 127):
+                nibble = offset + page * strides[0] + token * strides[1] + d
+                assert 0 <= nibble < storage_elements
+                byte = int(backing.view(-1)[nibble // 2])
+                expected = int(view.view(torch.uint8)[page, token, 0, d // 2])
+                assert ((byte >> (4 * (nibble % 2))) & 15) == ((expected >> (4 * (d % 2))) & 15)
 
 
 @pytest.mark.parametrize(

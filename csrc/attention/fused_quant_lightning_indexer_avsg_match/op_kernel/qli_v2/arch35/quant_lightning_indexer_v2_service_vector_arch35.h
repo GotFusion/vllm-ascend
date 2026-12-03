@@ -242,12 +242,12 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitVectorScratch(Allocator* allocat
     weightUB_ = weightBuf_.Get<WEIGHT_T>(); // weight
     allocator->InitBuffer(weightTempBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
     weightTempUB_ = weightTempBuf_.Get<float>();
-    // 大小：2(开dB) * 128 * 4 = 1KB
-    allocator->InitBuffer(kScaleBuf_, 2 * s2BaseSize_ * 16 * sizeof(SCALE_T));
-    kScaleUB_ = kScaleBuf_.Get<SCALE_T>(); // kScale
-
-    allocator->InitBuffer(qScaleBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
-    qScaleUB_ = qScaleBuf_.Get<SCALE_T>(); // qScale
+    if constexpr (!IS_MX && !IS_HIFLOAT4) {
+        allocator->InitBuffer(kScaleBuf_, 2 * s2BaseSize_ * 16 * sizeof(SCALE_T));
+        kScaleUB_ = kScaleBuf_.Get<SCALE_T>();
+        allocator->InitBuffer(qScaleBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
+        qScaleUB_ = qScaleBuf_.Get<SCALE_T>();
+    }
 
     allocator->InitBuffer(outBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * s2BaseSize_ * sizeof(SCORE_T));
     vec1OutUB_ = outBuf_.Get<SCORE_T>(); // out
@@ -590,7 +590,12 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
     uint32_t qkVLstride, qkStride;
 
 #if CVRATIO > 1
-    weightTempBase = weightTempUB_[pingpong * (UB_BANK_STRIDE / sizeof(float))];
+    if constexpr (IS_MXFP4 || IS_HIFLOAT4) {
+        weightTempBase1 = weightTempUB_.template ReinterpretCast<bfloat16_t>()[
+            pingpong * (UB_BANK_STRIDE / sizeof(bfloat16_t))];
+    } else {
+        weightTempBase = weightTempUB_[pingpong * (UB_BANK_STRIDE / sizeof(float))];
+    }
     qkBase = resMm1UB_[pingpong * (UB_BANK_STRIDE / sizeof(QK_T))];
     qkVLstride = (UB_BANK_DEPTH_STRIDE / sizeof(QK_T)) / CVRATIO * constInfo_.mBaseSizeMax;
     qkStride = gSize_ * UB_BANK_DEPTH_STRIDE / sizeof(QK_T);

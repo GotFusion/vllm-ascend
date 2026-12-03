@@ -15,15 +15,14 @@ using namespace avsg_match;
 constexpr uint32_t kQueriesPerCubeTile = 4;
 constexpr uint32_t kVectorsPerCube = 2;
 
-constexpr std::array<size_t, UsedQueries> kInputRanks{3, 4, 2, 2, 3, 1, 1, 2, 2, 2};
 
 // For view inputs, use the public logical shape when GE has it. Some ACLNN
 // bridges expose a flat backing allocation as the origin shape and keep the
 // view dimensions in the ND storage shape. Other inputs are canonical ND.
-const gert::Shape& InputShape(const gert::StorageShape& input, size_t index)
+const gert::Shape& InputShape(const gert::StorageShape& input, size_t index, size_t rank)
 {
     if ((index == Key || index == KeyScale || index == Status) &&
-        input.GetOriginShape().GetDimNum() == kInputRanks[index]) {
+        input.GetOriginShape().GetDimNum() == rank) {
         return input.GetOriginShape();
     }
     return input.GetStorageShape();
@@ -31,9 +30,9 @@ const gert::Shape& InputShape(const gert::StorageShape& input, size_t index)
 
 // Some ACLNN launchers omit view strides from the tiling context. In that
 // case the adapter provides the actual page stride as an attribute.
-bool ReadPageStride(gert::TilingContext* context, Input index, int64_t attr, uint32_t& result)
+bool ReadPageStride(gert::TilingContext* context, Input index, const gert::Shape& shape, int64_t attr,
+                    int64_t unitsPerElement, uint32_t& result)
 {
-    const auto& shape = InputShape(*context->GetInputShape(index), index);
     const auto* strides = context->GetRequiredInputStride(index);
     if (strides == nullptr || strides->GetDimNum() == 0) {
         strides = context->GetInputStride(index);
@@ -50,10 +49,11 @@ bool ReadPageStride(gert::TilingContext* context, Input index, int64_t attr, uin
         denseStride *= shape.GetDim(axis);
     }
     const int64_t stride = hasStrides ? strides->GetStride(0) : (attr ? attr : denseStride);
-    if (stride < denseStride || stride > UINT32_MAX || (attr != 0 && attr != stride)) {
+    if (stride < denseStride || stride % unitsPerElement != 0 || stride / unitsPerElement > UINT32_MAX || (attr != 0 && attr != stride)) {
         return false;
     }
-    result = static_cast<uint32_t>(stride);
+    // Packed MXFP4 ACL descriptors use logical 4-bit strides; Cube indexes bytes.
+    result = static_cast<uint32_t>(stride / unitsPerElement);
     return true;
 }
 
@@ -77,24 +77,29 @@ ge::graphStatus Tile(gert::TilingContext* context)
     OP_CHECK_IF(quantMode == nullptr || topk == nullptr || maskMode == nullptr || cmpRatio == nullptr ||
                     selectionBlock == nullptr || clearMtpTail == nullptr || keyStrideAttr == nullptr ||
                     scaleStrideAttr == nullptr ||
-                    !Fp8DecodeAttrs(*quantMode, *topk, *maskMode, *cmpRatio, *selectionBlock, *clearMtpTail) ||
+                    !SupportedDecodeAttrs(*quantMode, *topk, *maskMode, *cmpRatio, *selectionBlock, *clearMtpTail) ||
                     context->GetOptionalInputShape(UsedQueries) != nullptr ||
                     context->GetOptionalInputShape(CompressionResidual) != nullptr,
-                OP_LOGE(context->GetNodeName(), "Expected FP8 causal decode without padding or compression."),
+                OP_LOGE(context->GetNodeName(), "Expected supported quantized causal decode without padding or compression."),
                 return ge::GRAPH_FAILED);
-    constexpr std::array<ge::DataType, UsedQueries> types{
-        ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
+    const bool mx = IsMx(*quantMode);
+    const bool packed = *quantMode == kMxFp4;
+    const auto keyType = packed ? ge::DT_FLOAT4_E2M1 : ge::DT_FLOAT8_E4M3FN;
+    const auto scaleType = mx ? ge::DT_FLOAT8_E8M0 : ge::DT_FLOAT;
+    const std::array<size_t, UsedQueries> ranks{3, 4, 2, mx ? 4U : 2U, mx ? 5U : 3U, 1, 1, 2, 2, 2};
+    const std::array<ge::DataType, UsedQueries> types{
+        keyType, keyType, ge::DT_FLOAT, scaleType, scaleType,
         ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32};
-    for (size_t i = 0; i < kInputRanks.size(); ++i) {
+    for (size_t i = 0; i < ranks.size(); ++i) {
         const auto* input = context->GetInputShape(i);
         const auto* desc = context->GetInputDesc(i);
-        OP_CHECK_IF(input == nullptr || desc == nullptr || InputShape(*input, i).GetDimNum() != kInputRanks[i] ||
+        OP_CHECK_IF(input == nullptr || desc == nullptr || InputShape(*input, i, ranks[i]).GetDimNum() != ranks[i] ||
                         desc->GetDataType() != types[i],
                     OP_LOGE(context->GetNodeName(), "Input %zu has an invalid rank or dtype.", i),
                     return ge::GRAPH_FAILED);
     }
-    const auto shape = [context](Input input) -> const gert::Shape& {
-        return InputShape(*context->GetInputShape(input), input);
+    const auto shape = [context, &ranks](Input input) -> const gert::Shape& {
+        return InputShape(*context->GetInputShape(input), input, ranks[input]);
     };
     const int64_t rows = shape(Query).GetDim(0);
     const int64_t batch = shape(KeyLengths).GetDim(0);
@@ -118,20 +123,33 @@ ge::graphStatus Tile(gert::TilingContext* context)
                 return ge::GRAPH_FAILED);
 
     const gert::Shape rowHeads({rows, kHeads});
+    const auto qScale = mx ? gert::Shape({rows, kHeads, kMxScalePairs, kPackedElements}) : rowHeads;
+    const auto kScale = mx ? gert::Shape({pages, kPage, 1, kMxScalePairs, kPackedElements}) : gert::Shape({pages, kPage, 1});
     OP_CHECK_IF(shape(Query) != gert::Shape({rows, kHeads, kDim}) || shape(Key) != gert::Shape({pages, kPage, 1, kDim}) ||
-                    shape(Weights) != rowHeads || shape(QueryScale) != rowHeads ||
-                    shape(KeyScale) != gert::Shape({pages, kPage, 1}) ||
+                    shape(Weights) != rowHeads || shape(QueryScale) != qScale ||
+                    shape(KeyScale) != kScale ||
                     queryBoundaryCount != batch + 1 ||
                     shape(FullTable).GetDim(0) != batch || shape(HotTable).GetDim(0) != batch ||
                     shape(Status) != gert::Shape({batch, 2 * capacity}),
-                OP_LOGE(context->GetNodeName(), "Inconsistent FP8 indexer, page table or AVSG status shapes."),
+                OP_LOGE(context->GetNodeName(), "Inconsistent quantized indexer, page table or AVSG status shapes."),
                 return ge::GRAPH_FAILED);
     uint32_t keyStride = 0;
     uint32_t scaleStride = 0;
-    OP_CHECK_IF(!ReadPageStride(context, Key, *keyStrideAttr, keyStride) ||
-                    !ReadPageStride(context, KeyScale, *scaleStrideAttr, scaleStride),
+    OP_CHECK_IF(!ReadPageStride(context, Key, shape(Key), *keyStrideAttr, packed ? kPackedElements : 1, keyStride) ||
+                    !ReadPageStride(context, KeyScale, kScale, *scaleStrideAttr, 1, scaleStride) ||
+                    (mx && scaleStride % kPackedElements != 0),
                 OP_LOGE(context->GetNodeName(), "Expected packed page contents and a valid K/scale page stride."),
                 return ge::GRAPH_FAILED);
+    if (mx) {
+        for (auto input : {QueryScale, KeyScale}) {
+            auto offset = context->GetRequiredInputOffset(input);
+            if (offset < 0) {
+                offset = context->GetInputOffset(input);
+            }
+            OP_CHECK_IF(offset >= 0 && offset % kPackedElements != 0,
+                        OP_LOGE(context->GetNodeName(), "MX scale offset must preserve E8M0 pairs."), return ge::GRAPH_FAILED);
+        }
+    }
     const auto* stateStride = context->GetRequiredInputStride(Status);
     if (stateStride == nullptr || stateStride->GetDimNum() == 0) {
         stateStride = context->GetInputStride(Status);
@@ -166,7 +184,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const uint32_t vectorCores = blocks * kVectorsPerCube;
     uint64_t ub = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
-    const auto budget = DecodeUbBudget(ub, fullPages, capacity, queries);
+    const auto budget = ModeUbBudget(ub, fullPages, capacity, queries, *quantMode);
     OP_CHECK_IF(ub > UINT32_MAX || ub % kUbBlock != 0 || !budget.Fits(ub),
                 OP_LOGE(context->GetNodeName(),
                         "Per-core UB bytes: available=%llu LI=%llu LD=%llu Match=%llu.",
