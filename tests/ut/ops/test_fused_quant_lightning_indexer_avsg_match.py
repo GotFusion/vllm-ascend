@@ -15,7 +15,13 @@ def prepare_outputs(tmp_path_factory):
     source.write_text(
         '#include "avsg_match_outputs.h"\n'
         "#include <torch/library.h>\n"
+        "auto ub_budget(int64_t usable, int64_t pages, int64_t capacity, int64_t q) {\n"
+        "    auto budget = avsg_match::DecodeUbBudget(usable, pages, capacity, q);\n"
+        "    return std::make_tuple(int64_t(budget.li), int64_t(budget.ld), int64_t(budget.match),\n"
+        "                           int64_t(avsg_match::LdTrunkElements(usable, q)), budget.Fits(usable));\n"
+        "}\n"
         "TORCH_LIBRARY(avsg_meta_ut, m) {\n"
+        '    m.def("ub_budget", &ub_budget);\n'
         "    m.def(vllm_ascend::avsg::kFusedQuantIndexerMatchSchema, &vllm_ascend::avsg::prepare_avsg_match_outputs);\n"
         "}\n"
     )
@@ -168,3 +174,15 @@ def test_status_alias_on_paged_scale(prepare_outputs):
     inputs[9] = base[127 : pitch - 1].view_as(inputs[9])
     with pytest.raises(RuntimeError, match="status must not overlap"):
         prepare_outputs(*inputs)
+
+
+@pytest.mark.parametrize(("q", "li_peak", "ld_trunk"), [(1, 195360, 25088), (4, 219936, 22016)])
+def test_actual_950dt_ub_budget(prepare_outputs, q, li_peak, ld_trunk):
+    budget = torch.ops.avsg_meta_ut.ub_budget
+    li, ld, match, trunk, fits = budget(253952, 512, 8192, q)
+    assert li == li_peak and ld == 253728 and trunk == ld_trunk
+    assert fits and match < 253952
+    assert not budget(li_peak - 32, 512, 8192, q)[-1]
+    assert budget(li_peak, 512, 8192, q)[-1]
+    assert not budget(253952, 32768, 8192, q)[-1]
+    assert budget(32768, 512, 8192, q)[3] == 0

@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <stdint.h>
+
+#if defined(__CCE_AICORE__)
+#define AVSG_UB_CONSTEXPR __aicore__ constexpr
+#else
+#define AVSG_UB_CONSTEXPR constexpr
+#endif
+
+namespace avsg_match {
+constexpr uint32_t kTopK = 2048;
+constexpr uint32_t kUbBlock = 32;
+constexpr uint32_t k950UsableUbBytes = 248 * 1024;
+constexpr uint32_t kRadixBins = 256;
+
+// Scratch for the three radix histograms and the gather-control words.
+constexpr uint64_t kTopkFixedBytes = (3 * kRadixBins + 64) * sizeof(uint32_t);
+constexpr uint64_t kLdFixedBytes = kTopkFixedBytes + 64 * (4 + 2 + 2); // index, score and value output padding
+
+AVSG_UB_CONSTEXPR uint64_t Align32(uint64_t n) { return (n + kUbBlock - 1) / kUbBlock * kUbBlock; }
+AVSG_UB_CONSTEXPR uint64_t Larger(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+AVSG_UB_CONSTEXPR uint64_t RowReservation(uint64_t retainedRows)
+{
+    return retainedRows == 0 ? 0 : retainedRows * kTopK * sizeof(int32_t) + kUbBlock;
+}
+
+// InitVectorScratch, H=32, M=4 rows, two Vector lanes, score tile N=128.
+AVSG_UB_CONSTEXPR uint64_t Fp8VectorScratchBytes()
+{
+    constexpr uint64_t tile = 128, laneRows = 2, bankStride = 512, trunk = 16 * 1024;
+    constexpr uint64_t fixpipe = 2 * laneRows * 32 * tile * sizeof(float);
+    constexpr uint64_t weightsAndQScale = 3 * 2 * laneRows * bankStride;
+    constexpr uint64_t keyScale = 2 * tile * 16 * sizeof(float);
+    constexpr uint64_t vecScores = 2 * laneRows * tile * sizeof(uint16_t);
+    constexpr uint64_t merge = (kTopK + trunk) * sizeof(uint16_t);
+    constexpr uint64_t outputs = kTopK * (sizeof(uint32_t) + sizeof(uint16_t)) + 2 * 256;
+    constexpr uint64_t topkScratch = kTopkFixedBytes + kTopK * sizeof(uint32_t) + merge;
+    return fixpipe + weightsAndQScale + keyScale + vecScores + merge + outputs + topkScratch;
+}
+
+AVSG_UB_CONSTEXPR uint64_t LdScratchBytes(uint32_t trunk)
+{
+    // Sum the six simultaneous allocations in QLIV2Vector::InitLdScratch.
+    return 20 * kTopK + kLdFixedBytes + 8 * uint64_t(trunk);
+}
+
+AVSG_UB_CONSTEXPR uint32_t LdTrunkElements(uint64_t usableUb, uint64_t retainedRows)
+{
+    const uint64_t reserved = RowReservation(retainedRows);
+    if (usableUb < reserved) return 0;
+    const uint64_t scratch = usableUb - reserved;
+    const uint64_t target = k950UsableUbBytes - retainedRows * kTopK * sizeof(int32_t);
+    const uint64_t available = scratch < target ? scratch : target;
+    if (available < LdScratchBytes(kTopK)) return 0; // one complete LD shard must fit
+    return uint32_t((available - LdScratchBytes(0)) / (8 * kRadixBins) * kRadixBins);
+}
+
+AVSG_UB_CONSTEXPR uint64_t LdPeakBytes(uint64_t usableUb, uint64_t retainedRows)
+{
+    const auto trunk = LdTrunkElements(usableUb, retainedRows);
+    return RowReservation(retainedRows) + LdScratchBytes(trunk ? trunk : kTopK);
+}
+
+// Resident allocations are followed by the peak of two mutually exclusive
+// cursor branches in StageOne. The victim scan can emit the whole status;
+// hash insertion holds two masks and eight int32 arrays through fingerprinting.
+AVSG_UB_CONSTEXPR uint64_t MatchUbBytes(uint64_t fullPages, uint64_t capacity, uint64_t queries)
+{
+    const uint64_t resident = kUbBlock + queries * kTopK * sizeof(int32_t) +
+        Align32(sizeof(int32_t)) + Align32(queries * sizeof(int32_t)) + capacity * 2 * sizeof(int32_t) +
+        (Align32(fullPages) + Align32(capacity / 128)) * sizeof(int32_t);
+    const uint64_t victimScan = kTopK + capacity * sizeof(int32_t);
+    const uint64_t insert = 2 * kTopK + 8 * kTopK * sizeof(int32_t);
+    return resident + Larger(victimScan, insert);
+}
+
+struct UbBudget {
+    uint64_t li, ld, match;
+    AVSG_UB_CONSTEXPR bool Fits(uint64_t usable) const { return li <= usable && ld <= usable && match <= usable; }
+};
+
+AVSG_UB_CONSTEXPR UbBudget DecodeUbBudget(uint64_t usable, uint64_t fullPages, uint64_t capacity, uint64_t queries)
+{
+    return {Fp8VectorScratchBytes() + RowReservation(queries),
+            Larger(LdPeakBytes(usable, 0), LdPeakBytes(usable, queries)),
+            MatchUbBytes(fullPages, capacity, queries)};
+}
+} // namespace avsg_match
+
+#undef AVSG_UB_CONSTEXPR

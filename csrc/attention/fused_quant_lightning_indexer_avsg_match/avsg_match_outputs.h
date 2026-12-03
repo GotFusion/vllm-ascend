@@ -84,8 +84,9 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> prepare_avsg_m
     TORCH_CHECK(status.dim() == 2 && status.size(0) == batch && status.size(1) == 2 * hot_pages * kPage,
                 "status must have shape [B,2*capacity]");
     TORCH_CHECK(key.size(0) <= (int64_t(INT32_MAX) + 1) / kPage, "physical row IDs must fit int32");
-    TORCH_CHECK(MatchUbBytes(block_table.size(1), hot_pages * kPage, rows / batch) <= kArch35UbBytes,
-                "page tables and AVSG scratch exceed the 950DT UB budget");
+    const auto budget = DecodeUbBudget(k950UsableUbBytes, block_table.size(1), hot_pages * kPage, rows / batch);
+    TORCH_CHECK(budget.Fits(k950UsableUbBytes), "950DT UB budget exceeded: available=", k950UsableUbBytes,
+                " LI=", budget.li, " LD=", budget.ld, " Match=", budget.match);
     for (const auto *tensor : {&query, &key, &weights, &query_dequant_scale, &key_dequant_scale,
                                &cu_seqlens_q, &seqused_k, &block_table, &hot_block_table, &status}) {
         TORCH_CHECK(tensor->device() == query.device(), "all inputs must be on the same device");

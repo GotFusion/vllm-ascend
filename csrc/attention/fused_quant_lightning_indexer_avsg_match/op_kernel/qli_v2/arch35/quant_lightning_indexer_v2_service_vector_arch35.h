@@ -27,16 +27,11 @@
 #include "common/lightning_indexer_v2_service_vector_base_arch35.h"
 #include "../../avsg_row_handoff.h"
 #include "../../avsg_v2_scheduler.h"
+#include "../../avsg_ub_budget.h"
 
 namespace QLIV2Kernel {
 using namespace QLIV2Common;
 constexpr uint32_t TRUNK_LEN_16K = 16384;
-// LD阶段UB目标占用（248KB = 256KB UB - 8KB 系统保留）
-#if CVRATIO > 1
-constexpr uint32_t LD_UB_TARGET_BYTES = 248 * 1024;
-#else
-constexpr uint32_t LD_UB_TARGET_BYTES = 376 * 1024;
-#endif
 constexpr uint32_t TRUNK_LEN_12K = 12288;
 constexpr uint32_t TRUNK_LEN_8K = 8192;
 constexpr uint32_t TRUNK_LEN_4K = 4096;
@@ -210,6 +205,7 @@ private:
     int32_t s2BaseSize_ = 0;
     int32_t kCacheBlockSize_ = 0;
     int32_t maxBlockNumPerBatch_ = 0;
+    uint32_t usableUbBytes_ = 0;
     uint32_t topkCount_ = 0;
     uint32_t topkCountAlign256_ = 0; // topkCount对齐到256(直方图需要)，支持topk泛化
     uint32_t topkCountAlign16_ = 0;  // LD读取到UB，需要满足32B对齐
@@ -297,27 +293,8 @@ template <class Allocator>
 __aicore__ inline void QLIV2Vector<QLIV2T>::InitLdScratch(Allocator* allocator)
 {
 
-    // 根据sparseCount动态计算LD的trunk长度，使LD阶段UB占用尽量接近248KB且不超限
-    //
-    // UB总占用 = Σ各buffer，按 A=topkCountAlign256_、L=trunkLenLd_ 归并后：
-    //   Total = 20·A + 8·L + fixedBytes
-    //   A系数20 = ldIndex(4)+indicesOut(4)+mrgValue(2)+scoreOut(2)+valueOut(2)+topkTmp(6)
-    //   L系数8  = ldIndex(4)+mrgValue(2)+topkTmp(2)
-    //   fixedBytes = topk内部固定区 + 三输出buffer的+64余量(见下方命名常量)
-
-    // topk内部固定区: histograms(256)+idxHigh(256)+idxLow(256)+nkValue(64)，均为uint32
-    constexpr uint32_t TOPK_FIXED_BYTES = (3 * 256 + 64) * sizeof(uint32_t);
-    // 三输出buffer的+64余量(用于duplicate刷-1/刷0): indicesOut(uint32)+scoreOut(SCORE_T)+valueOut(bf16)
-    constexpr uint32_t OUTPUT_PAD_BYTES = 64 * (sizeof(uint32_t) + sizeof(SCORE_T) + sizeof(bfloat16_t));
-    const uint32_t fixedBytes = TOPK_FIXED_BYTES + OUTPUT_PAD_BYTES;
-
-    const uint32_t reservedBytes = retained_ == nullptr ? 0 : retained_->StorageBytes();
-    const uint32_t available = LD_UB_TARGET_BYTES - reservedBytes;
-    uint32_t availForTrunk = (available > 20 * topkCountAlign256_ + fixedBytes) ?
-                                 available - 20 * topkCountAlign256_ - fixedBytes : 0;
-    trunkLenLd_ = availForTrunk / 8;
-    // trunkLenLd_向下对齐到256，确保LD阶段UB不超限且满足topk直方图对齐要求
-    trunkLenLd_ = (trunkLenLd_ / 256) * 256;
+    const uint32_t retainedRows = retained_ == nullptr ? 0 : retained_->StorageBytes() / (topkCount_ * sizeof(int32_t));
+    trunkLenLd_ = avsg_match::LdTrunkElements(usableUbBytes_, retainedRows);
 
     // 更新topkOp_的trunkLen，使GetSharedTmpBufferSize返回正确尺寸
     topkOp_.Init(topkCount_, trunkLenLd_);
@@ -347,6 +324,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitParams(const struct QLIV2Common:
                                                        const QLIV2Common::LdSplitCoreInfo& ldInfo,
                                                        const QLIV2TilingData* __restrict tilingData)
 {
+    usableUbBytes_ = tilingData->ubBytes;
     this->constInfo_ = constInfo;
     this->ldInfo_ = ldInfo;
     blockS2StartIdx_ = 0;

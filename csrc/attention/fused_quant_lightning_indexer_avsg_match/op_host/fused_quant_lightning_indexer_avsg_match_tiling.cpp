@@ -166,8 +166,12 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const uint32_t vectorCores = blocks * kVectorsPerCube;
     uint64_t ub = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
-    OP_CHECK_IF(ub < kArch35UbBytes || ub > UINT32_MAX || MatchUbBytes(fullPages, capacity, queries) > ub,
-                OP_LOGE(context->GetNodeName(), "Page tables and AVSG scratch exceed per-core UB."),
+    const auto budget = DecodeUbBudget(ub, fullPages, capacity, queries);
+    OP_CHECK_IF(ub > UINT32_MAX || ub % kUbBlock != 0 || !budget.Fits(ub),
+                OP_LOGE(context->GetNodeName(),
+                        "Per-core UB bytes: available=%llu LI=%llu LD=%llu Match=%llu.",
+                        static_cast<unsigned long long>(ub), static_cast<unsigned long long>(budget.li),
+                        static_cast<unsigned long long>(budget.ld), static_cast<unsigned long long>(budget.match)),
                 return ge::GRAPH_FAILED);
 
     const uint32_t maxLength = static_cast<uint32_t>(fullPages * kPage);
