@@ -133,11 +133,14 @@ private:
 
     // A retained LD owner can also produce an unrelated unsplit GM row.
     // Only its final reduction (or a scheduler-approved sole direct producer) may write UB.
-    __aicore__ inline void PublishIndices(uint64_t offset, const DataCopyParams& params, bool finalOwner)
+    __aicore__ inline void PublishIndices(uint64_t offset, const DataCopyParams& params, bool finalOwner,
+                                          bool alreadyRetained = false)
     {
         if (retained_ != nullptr && finalOwner) {
             PipeBarrier<PIPE_V>();
-            DataCopy(retained_->GetRow(offset / topkCount_), indicesOutLocal_.ReinterpretCast<int32_t>(), topkCount_);
+            if (!alreadyRetained) {
+                DataCopy(retained_->GetRow(offset / topkCount_), indicesOutLocal_.ReinterpretCast<int32_t>(), topkCount_);
+            }
             PipeBarrier<PIPE_V>();
         } else {
             DataCopyPad(indiceOutGm[offset], indicesOutLocal_.ReinterpretCast<int32_t>(), params);
@@ -1070,6 +1073,11 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
     SetFlag<HardEvent::MTE3_V>(TOPK_MTE3_V_EVENT);
     for (uint32_t j = 0; j < ldInfo_.mNum; j++) {
         WaitFlag<HardEvent::MTE3_V>(TOPK_MTE3_V_EVENT);
+        const uint64_t indiceOutGmOffset =
+            ldInfo_.indiceOutCoreOffset + (ldInfo_.mStart + j) * constInfo_.kHeadNum * topkCount_;
+        const uint32_t globalRow = indiceOutGmOffset / topkCount_;
+        const bool writeRetained = QLIV2T::quantMode == QUANT_MODE_FP8 && topkCount_ == TOPK_2K &&
+                                   !returnValueFlag && retained_ != nullptr && retained_->OwnsSingleRow(globalRow);
         for (uint32_t i = 0; i < ldProcessNum; i++) {
             // 读取数据段过长
             if (ldProcessNum > 1) {
@@ -1117,7 +1125,13 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
             }
 
             PipeBarrier<PIPE_V>();
-            topkOp_.LdTopK(mrgValueLocal_, ldIndexLocal_, indicesOutLocal_, scoreOutLocal_, s2LenAlign, i,
+            // Only the final gather targets the owner's persistent row. Intermediate
+            // windows continue to merge through the original index scratch.
+            auto output = indicesOutLocal_;
+            if (writeRetained && i + 1 == ldProcessNum) {
+                output = retained_->GetRow(globalRow).template ReinterpretCast<uint32_t>();
+            }
+            topkOp_.LdTopK(mrgValueLocal_, ldIndexLocal_, output, scoreOutLocal_, s2LenAlign, i,
                            ldProcessNum);
             if (topkCountAlign256_ != topkCount_) {
                 uint64_t mask[2] = {0, 0};
@@ -1155,9 +1169,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
         }
         SetFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
         WaitFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
-        uint64_t indiceOutGmOffset =
-            ldInfo_.indiceOutCoreOffset + (ldInfo_.mStart + j) * constInfo_.kHeadNum * topkCount_;
-        PublishIndices(indiceOutGmOffset, copyOutParams, true);
+        PublishIndices(indiceOutGmOffset, copyOutParams, true, writeRetained);
         if (returnValueFlag) {
             AscendC::DataCopyPad(valueOutGm[indiceOutGmOffset], valueOutLocal_, copyOutValueParams);
         }

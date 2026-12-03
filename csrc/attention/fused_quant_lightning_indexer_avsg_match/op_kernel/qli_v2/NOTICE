@@ -17,6 +17,8 @@ Local integration changes:
 - Vector scratch can share a retained-row pool. Final owners deliver the
   ordered indices to Match in UB. Other producers publish to GM. LD sizes its
   gather window against the remaining UB and addresses strided shard rows.
+- For FP8 decode with one retained row, the last LD gather writes the
+  ordered indices directly into the Match owner's persistent UB row.
 - The default cache policy is upstream's. Test builds can bypass L2 for key
   reads (AVSG_TEST_CACHE_HINT bit 0) and FP8 key scale reads (bit 1).
 - MXFP4 and MXFP8 retain upstream's paired E8M0 GM loads and Load2DMX.

@@ -30,6 +30,11 @@ struct LocalTopkRow {
 
     __aicore__ inline uint32_t StorageBytes() const { return rowCount_ * topk_ * sizeof(int32_t); }
 
+    __aicore__ inline bool OwnsSingleRow(uint32_t globalRow) const
+    {
+        return rowCount_ == 1 && firstGlobalRow_ == globalRow;
+    }
+
     __aicore__ inline AscendC::LocalTensor<int32_t> GetRow(uint32_t globalRow)
     {
         const uint32_t row = globalRow - firstGlobalRow_;
