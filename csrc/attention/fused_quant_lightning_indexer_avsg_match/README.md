@@ -23,7 +23,7 @@ All tensors must be contiguous on the same device. Use distinct hot pages and st
 | query, key | FP8 E4M3FN `[T,32,128]`, `[pages,128,1,128]` | TND queries and paged index keys |
 | weights | BF16 `[T,32]` | Per-query head weights |
 | query_dequant_scale, key_dequant_scale | FP32 `[T,32]`, `[pages,128,1]` | Per-token, per-head scales |
-| actual_seq_lengths_query | int32 `[B]` | Cumulative ends `[Q,2Q,…,BQ]` with `T=B*Q` |
+| actual_seq_lengths_query | int32 `[B+1]` or `[B]` | Query boundaries `[0,Q,2Q,…,T]` with `T=B*Q`. The existing cumulative ends `[Q,2Q,…,T]` are also accepted. |
 | actual_seq_lengths_key | int32 `[B]` | Valid key length per request, at least `2048+Q-1` under the causal mask |
 | block_table | int32 `[B,full_pages_per_request]` | Physical source page IDs in the key cache |
 | hot_block_table | int32 `[B,C/128]` | Physical destination page IDs for each request's hot KV pool |

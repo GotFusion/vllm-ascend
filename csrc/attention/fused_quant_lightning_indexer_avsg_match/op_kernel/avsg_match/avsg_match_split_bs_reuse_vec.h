@@ -111,7 +111,8 @@ public:
             static_cast<int64_t>(UB_BLOCK_ALIGN_BYTES));
 
         int64_t totalUb = CeilAlign(static_cast<int64_t> (tiling_->ubSize - UB_BLOCK_ALIGN_BYTES), static_cast<int64_t>(UB_BLOCK_ALIGN_BYTES));
-        tmpbuffUb_ = CeilAlign(static_cast<int64_t>(totalUb - selTopKIdxUb_ - selKvActSeqUb_), static_cast<int64_t>(UB_BLOCK_ALIGN_BYTES)); // Bytes
+        const int64_t indexBytes = localRow_ == nullptr ? selTopKIdxUb_ : localRow_->StorageBytes();
+        tmpbuffUb_ = totalUb - indexBytes - selKvActSeqUb_;
 
         if (localRow_ != nullptr) {
             localRow_->scratch.InitBuffer(workBuf_, selKvActSeqUb_ + tmpbuffUb_);
@@ -130,8 +131,8 @@ public:
 
         // [batchsize] 每个batch实际的seq长度
         fullKvActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)full_kv_actual_seq + blkIdx_ * tiling_->stageOneMainCoreBsLoopNum);
-        // [batchsize] Cumulative query lengths (TND batch boundaries).
-        fullQActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)full_q_actual_seq);
+        // cu_seqlens_q[B+1] or the legacy cumulative ends[B] with an implicit leading zero.
+        fullQActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)full_q_actual_seq, tiling_->batchsize + tiling_->hasQueryStart);
 
         // [batchsize] Reused token counts accumulated across queries.
         selKvActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)selection_kv_actual_seq + blkIdx_ * tiling_->stageOneMainCoreBsLoopNum);
@@ -237,15 +238,18 @@ private:
         AscendC::PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline int64_t GetActualQSeqLen(int64_t bsIdx)
+    __aicore__ inline int64_t GetQueryBoundary(int64_t index)
     {
-        return fullQActualSeqGm_.GetValue(bsIdx);
+        if (tiling_->hasQueryStart) {
+            return fullQActualSeqGm_.GetValue(index);
+        }
+        return index == 0 ? 0 : fullQActualSeqGm_.GetValue(index - 1);
     }
 
     __aicore__ inline LocalTensor<int32_t> AcquireTopKIndices(int64_t globalOffset)
     {
         if (localRow_ != nullptr) {
-            return localRow_->tokens;
+            return localRow_->GetRow(globalOffset);
         }
         int64_t gmOffset = globalOffset * tiling_->topk;
         LocalTensor<int32_t> selTopKIdxLocal = selTopKIdxQue_.AllocTensor<int32_t>();
@@ -638,8 +642,8 @@ private:
         // 在 batch 循环前，一次性将当前核负责的元素范围
         int32_t firstBatchId = blkIdx_ * tiling_->stageOneMainCoreBsLoopNum;
         int32_t lastBatchId = firstBatchId + stageOneLoopNum_ - 1;
-        int64_t gmStart = (firstBatchId == 0) ? 0 : GetActualQSeqLen(firstBatchId - 1) * tiling_->headnum;
-        int64_t gmEnd = GetActualQSeqLen(lastBatchId) * tiling_->headnum;
+        int64_t gmStart = GetQueryBoundary(firstBatchId) * tiling_->headnum;
+        int64_t gmEnd = GetQueryBoundary(lastBatchId + 1) * tiling_->headnum;
         LocalTensor<int32_t> mismatchNumLocal = rootCursor.Alloc<int32_t>(gmEnd - gmStart);
 
         int64_t curFullKvSeqLen = 0;
@@ -651,9 +655,8 @@ private:
 
             int32_t globalBatchId = (blkIdx_ * tiling_->stageOneMainCoreBsLoopNum + loopIdx);
 
-            int64_t cumQSeqLen = GetActualQSeqLen(globalBatchId);
-            int64_t tOffset = (globalBatchId == 0) ? 0 : GetActualQSeqLen(globalBatchId - 1);
-            curFullQSeqLen = cumQSeqLen - tOffset;
+            int64_t tOffset = GetQueryBoundary(globalBatchId);
+            curFullQSeqLen = GetQueryBoundary(globalBatchId + 1) - tOffset;
             int64_t curFullKvSeqModify = curFullKvSeqLen - curFullQSeqLen;
 
             TempBufferCursor cursor = rootCursor.Fork(); // 每个batch重新创建cursor

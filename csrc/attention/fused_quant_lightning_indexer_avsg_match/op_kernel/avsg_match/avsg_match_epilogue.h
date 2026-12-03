@@ -27,6 +27,7 @@ struct AvsgMatchTilingData {
     int64_t fullMaxBlockNum;
     int64_t selMaxBlockNum;
     int64_t batchsize;
+    bool hasQueryStart;
     int64_t t;
     int64_t statesize;
     int64_t ubSize;
@@ -42,7 +43,8 @@ namespace AvsgMatchNs {
 // even-numbered AIV owns request blockIdx/2. Otherwise IDs arrive through GM.
 __aicore__ inline void RunAvsgMatch(
     AscendC::TPipe* pipe, GM_ADDR hotBlockTable, GM_ADDR status, GM_ADDR statusOut, GM_ADDR sparseIndices,
-    GM_ADDR fullBlockTable, GM_ADDR keyLengths, GM_ADDR cumulativeQueryLengths, GM_ADDR hits, GM_ADDR copyMapping, GM_ADDR copyCount,
+    GM_ADDR fullBlockTable, GM_ADDR keyLengths, GM_ADDR queryBoundaries, bool hasQueryStart,
+    GM_ADDR hits, GM_ADDR copyMapping, GM_ADDR copyCount,
     uint32_t batch, uint32_t queryRows, uint32_t fullPagesPerRequest, uint32_t capacity, uint32_t ubBytes,
     uint32_t vectorCores, avsg_fusion::LocalTopkRow *localRow)
 {
@@ -63,12 +65,13 @@ __aicore__ inline void RunAvsgMatch(
     config.fullMaxBlockNum = fullPagesPerRequest;
     config.selMaxBlockNum = capacity / AvsgMatchTilingData::selKvBlockSize;
     config.batchsize = batch;
+    config.hasQueryStart = hasQueryStart;
     config.t = queryRows;
     config.statesize = capacity;
     config.ubSize = ubBytes;
 
     AvsgMatchSplitBsReuseVec match(pipe, &config, localRow);
-    match.Init(hotBlockTable, status, statusOut, sparseIndices, fullBlockTable, keyLengths, cumulativeQueryLengths, hits,
+    match.Init(hotBlockTable, status, statusOut, sparseIndices, fullBlockTable, keyLengths, queryBoundaries, hits,
                copyMapping, copyCount, worker);
     match.Process();
 }

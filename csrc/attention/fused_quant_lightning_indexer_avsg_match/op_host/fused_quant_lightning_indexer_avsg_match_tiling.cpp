@@ -57,7 +57,8 @@ ge::graphStatus Tile(gert::TilingContext* context)
         return context->GetInputShape(input)->GetStorageShape();
     };
     const int64_t rows = shape(Query).GetDim(0);
-    const int64_t batch = shape(QueryEnds).GetDim(0);
+    const int64_t batch = shape(KeyLengths).GetDim(0);
+    const int64_t queryBoundaryCount = shape(QueryBoundaries).GetDim(0);
     const int64_t pages = shape(Key).GetDim(0);
     const int64_t fullPages = shape(FullTable).GetDim(1);
     const int64_t hotPages = shape(HotTable).GetDim(1);
@@ -79,7 +80,8 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const gert::Shape rowHeads({rows, kHeads});
     OP_CHECK_IF(shape(Query) != gert::Shape({rows, kHeads, kDim}) || shape(Key) != gert::Shape({pages, kPage, 1, kDim}) ||
                     shape(Weights) != rowHeads || shape(QueryScale) != rowHeads ||
-                    shape(KeyScale) != gert::Shape({pages, kPage, 1}) || shape(KeyLengths) != shape(QueryEnds) ||
+                    shape(KeyScale) != gert::Shape({pages, kPage, 1}) ||
+                    (queryBoundaryCount != batch && queryBoundaryCount != batch + 1) ||
                     shape(FullTable).GetDim(0) != batch || shape(HotTable).GetDim(0) != batch ||
                     shape(Status) != gert::Shape({batch, 2 * capacity}),
                 OP_LOGE(context->GetNodeName(), "Inconsistent FP8 indexer, page table or AVSG status shapes."),
@@ -131,6 +133,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     tile.set_capacity(capacity);
     tile.set_ubBytes(static_cast<uint32_t>(ub));
     tile.set_vectorCores(vectorCores);
+    tile.set_hasQueryStart(queryBoundaryCount == batch + 1);
 
     auto* raw = context->GetRawTilingData();
     auto* workspace = context->GetWorkspaceSizes(1);

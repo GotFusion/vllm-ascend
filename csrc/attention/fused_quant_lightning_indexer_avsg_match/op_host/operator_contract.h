@@ -8,7 +8,7 @@
 #include "exe_graph/runtime/shape.h"
 
 namespace avsg_match {
-enum Input : size_t { Query, Key, Weights, QueryScale, KeyScale, QueryEnds, KeyLengths, FullTable, HotTable, Status, NumInputs };
+enum Input : size_t { Query, Key, Weights, QueryScale, KeyScale, QueryBoundaries, KeyLengths, FullTable, HotTable, Status, NumInputs };
 constexpr int64_t kPage = 128;
 constexpr int64_t kTopK = 2048;
 constexpr int64_t kHeads = 32;

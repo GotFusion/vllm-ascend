@@ -21,6 +21,7 @@ TILING_DATA_FIELD_DEF(uint32_t, sparseMode)
 TILING_DATA_FIELD_DEF(uint32_t, capacity)
 TILING_DATA_FIELD_DEF(uint32_t, ubBytes)
 TILING_DATA_FIELD_DEF(uint32_t, vectorCores)
+TILING_DATA_FIELD_DEF(uint32_t, hasQueryStart)
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(FusedQuantLightningIndexerAvsgMatch, FusedQuantLightningIndexerAvsgMatchTilingData)
 }  // namespace optiling

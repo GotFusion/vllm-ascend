@@ -10,13 +10,15 @@ ge::graphStatus InferShape(gert::InferShapeContext* context)
         return ge::GRAPH_FAILED;
     }
     const auto* query = context->GetInputShape(avsg_match::Query);
-    const auto* queryEnds = context->GetInputShape(avsg_match::QueryEnds);
+    const auto* queryBoundaries = context->GetInputShape(avsg_match::QueryBoundaries);
+    const auto* keyLengths = context->GetInputShape(avsg_match::KeyLengths);
     const auto* status = context->GetInputShape(avsg_match::Status);
-    if (query == nullptr || queryEnds == nullptr || status == nullptr || query->GetDimNum() != 3 ||
-        queryEnds->GetDimNum() != 1 || status->GetDimNum() != 2) {
+    if (query == nullptr || queryBoundaries == nullptr || keyLengths == nullptr || status == nullptr ||
+        query->GetDimNum() != 3 || queryBoundaries->GetDimNum() != 1 || keyLengths->GetDimNum() != 1 ||
+        status->GetDimNum() != 2) {
         return ge::GRAPH_FAILED;
     }
-    const auto shapes = avsg_match::OutputShapes(query->GetDim(0), queryEnds->GetDim(0), *status);
+    const auto shapes = avsg_match::OutputShapes(query->GetDim(0), keyLengths->GetDim(0), *status);
     for (size_t i = 0; i < shapes.size(); ++i) {
         auto* output = context->GetOutputShape(i);
         if (output == nullptr) {

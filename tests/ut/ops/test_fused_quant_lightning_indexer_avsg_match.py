@@ -49,10 +49,14 @@ def meta_inputs(batch=1, queries=1, capacity=4096):
     return [torch.empty(shape, dtype=dtype, device="meta") for shape, dtype in zip(shapes, dtypes)]
 
 
+@pytest.mark.parametrize("include_query_start", [False, True], ids=["ends", "prefix"])
 @pytest.mark.parametrize(("batch", "queries", "capacity"), [(1, 1, 4096), (8, 1, 8192), (8, 4, 8192)])
-def test_avsg_output_contract(prepare_outputs, batch, queries, capacity):
+def test_avsg_output_contract(prepare_outputs, batch, queries, capacity, include_query_start):
     rows = batch * queries
-    slots, hits, mapping, counts = prepare_outputs(*meta_inputs(batch, queries, capacity))
+    inputs = meta_inputs(batch, queries, capacity)
+    if include_query_start:
+        inputs[5] = inputs[5].new_empty(batch + 1)
+    slots, hits, mapping, counts = prepare_outputs(*inputs)
     assert [x.shape for x in (slots, hits, mapping, counts)] == [
         (rows, 1, 2048),
         (batch,),
@@ -69,6 +73,7 @@ def test_avsg_output_contract(prepare_outputs, batch, queries, capacity):
         (2, lambda x: x.to(torch.float32), "weights"),
         (4, lambda x: x.squeeze(-1), "key_dequant_scale"),
         (5, lambda x: x.unsqueeze(0), "lengths"),
+        (5, lambda x: x.new_empty(x.numel() + 2), "lengths"),
         (7, lambda x: x[:, :1], "full block table"),
         (9, lambda x: x[:, :-1], "status must have shape"),
         (9, lambda x: torch.empty_like(x).repeat_interleave(2, dim=1)[:, ::2], "contiguous"),

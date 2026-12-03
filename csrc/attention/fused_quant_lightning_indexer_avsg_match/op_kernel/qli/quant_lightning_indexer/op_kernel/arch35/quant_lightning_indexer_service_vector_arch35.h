@@ -178,11 +178,7 @@ __aicore__ inline void QLIVector<QLIT>::InitVectorBuffers(Allocator *allocator)
     mrgValueLocal_ = mrgValueBuf_.Get<SCORE_T>();
     outInvalidLocal_ = mrgValueBuf_.Get<int32_t>();
 
-    if (localRow_ != nullptr) {
-        // Every retained row is a full, aligned 2048-entry top-k. The temporary
-        // 64-element padding below is only needed for LI's short-key fill path.
-        indicesOutLocal_ = localRow_->tokens.ReinterpretCast<uint32_t>();
-    } else {
+    if (localRow_ == nullptr) {
         allocator->InitBuffer(indicesOutBuf_,
                          (topkCountAlign256_ + 64) *
                              sizeof(uint32_t)); // 大小：(topkCountAlign256_ + 64) * 4  64:duplicate刷-1需要额外空间
@@ -195,7 +191,9 @@ __aicore__ inline void QLIVector<QLIT>::InitVectorBuffers(Allocator *allocator)
     uint64_t topkSharedTmpSize = topkOp_.GetSharedTmpBufferSize();
     allocator->InitBuffer(topkSharedTmpBuf_, topkSharedTmpSize);
     topkSharedTmpLocal_ = topkSharedTmpBuf_.Get<uint32_t>();
-    topkOp_.InitBuffers(topkSharedTmpLocal_, indicesOutLocal_);
+    if (localRow_ == nullptr) {
+        topkOp_.InitBuffers(topkSharedTmpLocal_, indicesOutLocal_);
+    }
 
     // 刷-1
     Duplicate(kScaleUB_, static_cast<SCALE_T>(0), 2 * s2BaseSize_ * 16);
@@ -484,6 +482,14 @@ __aicore__ inline void QLIVector<QLIT>::ProcessTopK(const QLICommon::RunInfo &in
     for (uint32_t i = 0; i < qliCurAivS1ProcNum; i++) {
         uint32_t qliRowIdx = blockId_ % 2 * CeilDiv(qliCurS1ProcNum, 2) + i;
         uint32_t qliVecOffset = blockId_ % 2 * CeilDiv(s1BaseSize_, 2) + i;
+
+        if (localRow_ != nullptr) {
+            // ValidDecodeLengths guarantees a uniform TND stride and a full top-k.
+            // One ping-pong bank of the radix merge aliases the actual output row.
+            const uint32_t globalRow = info.bIdx * info.actS1Size + qliCurS1Idx + qliRowIdx;
+            indicesOutLocal_ = localRow_->GetRow(globalRow).ReinterpretCast<uint32_t>();
+            topkOp_.InitBuffers(topkSharedTmpLocal_, indicesOutLocal_);
+        }
 
         SCORE_T qliZero = 0;
         int32_t qliNeg = -1;

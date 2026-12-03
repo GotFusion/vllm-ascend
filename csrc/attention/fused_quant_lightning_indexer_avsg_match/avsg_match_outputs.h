@@ -41,9 +41,12 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> prepare_avsg_m
                                &hot_block_table, &status}) {
         TORCH_CHECK(tensor->scalar_type() == at::kInt, "lengths, page tables and status must be int32");
     }
-    TORCH_CHECK(actual_seq_lengths_key.dim() == 1 && actual_seq_lengths_key.numel() > 0 &&
-                actual_seq_lengths_query.sizes() == actual_seq_lengths_key.sizes(), "lengths must have shape [B]");
+    TORCH_CHECK(actual_seq_lengths_key.dim() == 1 && actual_seq_lengths_key.numel() > 0,
+                "key lengths must have shape [B] with B > 0");
     const int64_t batch = actual_seq_lengths_key.size(0);
+    TORCH_CHECK(actual_seq_lengths_query.dim() == 1 &&
+                (actual_seq_lengths_query.numel() == batch || actual_seq_lengths_query.numel() - 1 == batch),
+                "query lengths must have shape [B+1] (prefix starting at zero) or [B] (cumulative ends)");
     const int64_t rows = query.size(0);
     TORCH_CHECK(hot_block_table.dim() == 2 && hot_block_table.size(0) == batch,
                 "hot_block_table must have shape [B,hot_pages]");

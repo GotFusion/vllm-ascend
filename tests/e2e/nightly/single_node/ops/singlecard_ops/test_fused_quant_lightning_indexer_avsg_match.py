@@ -76,14 +76,14 @@ class Case:
             torch.randn((*shape, DIM), generator=generator).to(torch.float8_e4m3fn).npu() for _ in range(steps)
         ]
 
-    def run(self, query):
+    def run(self, query, query_lengths=None):
         return self.fused(
             query,
             self.key,
             self.weights,
             self.query_scale,
             self.key_scale,
-            self.q_ends,
+            self.q_ends if query_lengths is None else query_lengths,
             self.k_lens,
             self.full_table,
             self.hot_table,
@@ -160,6 +160,37 @@ def test_persistent_match(batch, lanes, capacity):
     hits = check_step(case, case.queries[0], memory)
     assert (hits > 0).all()
     check_step(case, case.queries[1], memory)
+
+
+@pytest.mark.parametrize(("batch", "lanes", "capacity"), [(1, 1, 4096), (8, 4, 8192)])
+def test_query_prefix_replays_legacy_outputs_and_state(batch, lanes, capacity):
+    case = Case(batch, lanes, capacity, length=8192, steps=2)
+    prefix = torch.cat([case.q_ends.new_zeros(1), case.q_ends])
+
+    def replay(lengths):
+        case.status.fill_(-1)
+        steps = []
+        for query in case.queries:
+            outputs = case.run(query, lengths)
+            steps.append([value.cpu() for value in (*outputs, case.status)])
+        return steps
+
+    for expected, actual in zip(replay(case.q_ends), replay(prefix)):
+        for legacy_value, prefix_value in zip(expected, actual):
+            torch.testing.assert_close(prefix_value, legacy_value)
+
+
+@pytest.mark.parametrize("position", [0, 1, -1], ids=["start", "interior", "end"])
+def test_invalid_prefix_preserves_status(position):
+    case = Case(2, 4, 8192, length=8192, steps=1)
+    prefix = torch.cat([case.q_ends.new_zeros(1), case.q_ends])
+    _, valid_hits, _, _ = case.run(case.queries[0], prefix)
+    assert (valid_hits.cpu() >= 0).all()
+    before = case.status.cpu()
+    prefix[position] += 1
+    _, hits, _, counts = case.run(case.queries[0], prefix)
+    assert (hits.cpu() == -1).all() and (counts.cpu() == -1).all()
+    torch.testing.assert_close(case.status.cpu(), before)
 
 
 def seed_victim_request(request, capacity, misses):
