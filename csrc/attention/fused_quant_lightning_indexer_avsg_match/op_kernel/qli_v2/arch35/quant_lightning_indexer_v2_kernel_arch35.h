@@ -31,7 +31,6 @@
 namespace QLIV2Kernel {
 using namespace QLIV2Common;
 using namespace matmul;
-using namespace optiling;
 using AscendC::CacheMode;
 using AscendC::CrossCoreSetFlag;
 using AscendC::CrossCoreWaitFlag;
