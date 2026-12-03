@@ -17,8 +17,11 @@ Local integration changes:
 - Vector scratch can share a retained-row pool. Final owners deliver the
   ordered indices to Match in UB. Other producers publish to GM. LD sizes its
   gather window against the remaining UB and addresses strided shard rows.
-- The default cache policy is upstream's. Test builds can bypass L2 for key
-  reads (AVSG_TEST_CACHE_HINT bit 0) and FP8 key scale reads (bit 1).
+- FP8 decode bypasses L2 for Cube key reads on batches of 16 or 32 with
+  65,536 actual keys per request, one or four queries, and dense page strides.
+  Other shapes and MX modes use the upstream policy. Standalone test builds
+  override both decisions with AVSG_TEST_CACHE_HINT (bit 0 for the key,
+  bit 1 for the FP8 key scale).
 - MXFP4 and MXFP8 retain upstream's paired E8M0 GM loads and Load2DMX.
   The page stride sent to the MXFP4 Cube is measured in packed bytes.
   The MX Vector receives weights and QK from Cube without Vector descale

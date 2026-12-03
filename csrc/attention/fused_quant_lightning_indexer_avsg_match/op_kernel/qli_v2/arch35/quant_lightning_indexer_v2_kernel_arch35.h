@@ -24,6 +24,7 @@
 #include "quant_lightning_indexer_v2_common_arch35.h"
 #include "quant_lightning_indexer_v2_service_vector_arch35.h"
 #include "quant_lightning_indexer_v2_service_cube_arch35.h"
+#include "../../avsg_decode_inputs.h"
 #include "../../avsg_v2_scheduler.h"
 
 #include "common/lightning_indexer_v2_kernel_base_arch35.h"
@@ -66,7 +67,8 @@ public:
                                 __gm__ uint8_t* qliV2CmpResidualK, __gm__ uint8_t* blockTable,
                                 __gm__ uint8_t* sparseIndices, __gm__ uint8_t* workspace,
                                 const QLIV2TilingData* __restrict tiling, TPipe* tPipe,
-                                const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained);
+                                const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained,
+                                bool disableKeyL2);
     __aicore__ inline void Process();
 
     // =================================类型定义区=================================
@@ -317,7 +319,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
     __gm__ uint8_t* keyScale, __gm__ uint8_t* cuSeqlensQ, __gm__ uint8_t* sequsedQ, __gm__ uint8_t* qliV2SequsedK,
     __gm__ uint8_t* qliV2CmpResidualK, __gm__ uint8_t* blockTable, __gm__ uint8_t* sparseIndices,
     __gm__ uint8_t* workspace, const QLIV2TilingData* __restrict tiling, TPipe* tPipe,
-    const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained)
+    const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained, bool disableKeyL2)
 {
     if ASCEND_IS_AIV {
         qliV2BlockIndex = GetBlockIdx(); // vec:0-47
@@ -356,9 +358,9 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
             GlobalTensor<SCALE_T> kScaleGmForVec;
             qScaleGmForVec.SetGlobalBuffer((__gm__ SCALE_T*)queryScale);
             kScaleGmForVec.SetGlobalBuffer((__gm__ SCALE_T*)keyScale);
-#if defined(AVSG_TEST_CACHE_HINT) && (AVSG_TEST_CACHE_HINT & 2)
-            kScaleGmForVec.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-#endif
+            if constexpr (avsg_v2::kDisableKeyScaleL2) {
+                kScaleGmForVec.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+            }
             qliV2VectorService.InitVecInputTensor(weightsGm, indiceOutGm, blockTableGm, valueOutGm, outputIdxOffsetGm,
                                                   qScaleGmForVec, kScaleGmForVec);
         }
@@ -372,9 +374,9 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
             blockTableGm.SetGlobalBuffer((__gm__ int32_t*)blockTable);
         }
         keyGm.SetGlobalBuffer((__gm__ K_T*)key);
-#if defined(AVSG_TEST_CACHE_HINT) && (AVSG_TEST_CACHE_HINT & 1)
-        keyGm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
-#endif
+        if (disableKeyL2) {
+            keyGm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        }
         if constexpr (IS_MX || IS_HIFLOAT4) {
             mxQueryScaleGmBf16.SetGlobalBuffer((__gm__ bfloat16_t*)queryScale);
             mxKeyScaleGmBf16.SetGlobalBuffer((__gm__ bfloat16_t*)keyScale);

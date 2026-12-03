@@ -9,6 +9,7 @@
 
 using QLIV2TilingData = FusedQuantLightningIndexerAvsgMatchTilingData;
 
+#include "avsg_decode_inputs.h"
 #include "avsg_match/avsg_match_epilogue.h"
 #include "avsg_v2_scheduler.h"
 #include "qli_v2/arch35/quant_lightning_indexer_v2_kernel_arch35.h"
@@ -24,8 +25,6 @@ using MxFp4 = Indexer<fp4x2_e2m1_t, bfloat16_t, fp8_e8m0_t, QLIV2Common::QUANT_M
 using MxFp8 = Indexer<fp8_e4m3fn_t, float, fp8_e8m0_t, QLIV2Common::QUANT_MODE_MXFP8>;
 using Lengths = avsg_v2::SequenceLengths<const __gm__ int32_t*>;
 
-constexpr uint32_t EMPTY_AVSG_TOKEN = 0x00ffffffU;
-
 // Standalone OPP test builds exercise alternative transports with the same Torch ABI.
 #if defined(AVSG_TEST_HANDOFF_MODE)
 static_assert(AVSG_TEST_HANDOFF_MODE == 1 || AVSG_TEST_HANDOFF_MODE == 2,
@@ -36,26 +35,6 @@ constexpr bool RETAIN_FOUR = AVSG_TEST_HANDOFF_MODE == 2;
 constexpr bool FORCE_GM = false;
 constexpr bool RETAIN_FOUR = false;
 #endif
-
-// All MIX participants inspect the same lengths before their first handshake.
-// Match accepts only full causal top-k rows until it can mask invalid IDs.
-__aicore__ inline bool ValidDecodeLengths(const Lengths& lengths, const QLIV2TilingData& shape)
-{
-    const uint32_t rows = shape.maxSeqlenQ;
-    if (lengths.Prefix(0) != 0 || rows * shape.sparseCount > shape.capacity ||
-        lengths.seqUsedQ != nullptr || lengths.cmpResidualK != nullptr) {
-        return false;
-    }
-    const uint32_t minKeys = shape.sparseCount + rows - 1;
-    for (uint32_t b = 0; b < shape.bSize; ++b) {
-        const uint32_t keys = static_cast<uint32_t>(lengths.UsedK(b));
-        if (lengths.Prefix(b + 1) != int32_t((b + 1) * rows) || keys < minKeys ||
-            keys > shape.s2Size || keys > EMPTY_AVSG_TOKEN) {
-            return false;
-        }
-    }
-    return true;
-}
 
 __aicore__ inline void MarkInvalidCounts(GM_ADDR result, uint32_t count)
 {
@@ -117,7 +96,8 @@ __aicore__ inline void RunQuantized(
                                  avsg_v2::QuantizedStripePolicy<std::is_same_v<LiKernel, Fp8>>()};
     avsg_v2::CorePlan plan;
     LocalRequests local;
-    if (!ValidDecodeLengths(lengths, shape) ||
+    const auto inputs = avsg_v2::InspectDecodeInputs<std::is_same_v<LiKernel, Fp8>>(lengths, shape);
+    if (!inputs.valid ||
         !avsg_v2::BuildSchedule(config, lengths, cube, lane, plan, CollectRequests{&local, 2 * cube + lane})) {
         if ASCEND_IS_AIV {
             if (GetBlockIdx() == 0) {
@@ -144,7 +124,8 @@ __aicore__ inline void RunQuantized(
     {
         LiKernel indexer;
         indexer.Init(query, key, weights, queryScale, keyScale, queryBoundaries, usedQueryRows, keyLengths,
-                     keyResidual, fullBlockTable, sparseIndices, liWorkspace, &shape, &pipe, plan, retained);
+                     keyResidual, fullBlockTable, sparseIndices, liWorkspace, &shape, &pipe, plan, retained,
+                     inputs.disableKeyL2);
         indexer.Process();
     }
 

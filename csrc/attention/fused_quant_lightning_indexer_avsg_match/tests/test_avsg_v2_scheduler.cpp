@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Build with: c++ -std=c++17 -O2 test_avsg_v2_scheduler.cpp -o /tmp/test_avsg_v2_scheduler
+#include "../op_kernel/avsg_decode_inputs.h"
 #include "../op_kernel/avsg_v2_scheduler.h"
 
 #include <algorithm>
@@ -691,6 +692,71 @@ void CheckExtendedCases(RunCounts& count)
     Verify(mixed, MakeConfig(mixed, 64, 1, 2048, 2, Q4Mode::ParallelRows), count);
 }
 
+void CheckDecodeCacheHints()
+{
+    struct Tiling {
+        uint32_t bSize, maxSeqlenQ;
+        uint32_t sparseCount = 2048, capacity = 8192, s2Size = 131072;
+        uint32_t keyStride0 = 128 * 128, keyDequantScaleStride0 = 128;
+    };
+    struct Lengths : SequenceLengths<const int32_t*> {
+        mutable uint32_t keyReads = 0;
+        int32_t UsedK(uint32_t b) const
+        {
+            ++keyReads;
+            return seqUsedK[b];
+        }
+    };
+    auto check = [](const Shape& shape, const Tiling& tile, bool expectedPlainFp8, bool valid = true) {
+        for (bool plainFp8 : {true, false}) {
+            Lengths lengths{{shape.prefix.data(), shape.keys.data()}};
+            const auto policy = plainFp8 ? InspectDecodeInputs<true>(lengths, tile)
+                                         : InspectDecodeInputs<false>(lengths, tile);
+            CHECK(policy.valid == valid);
+#if defined(AVSG_TEST_CACHE_HINT)
+            (void)expectedPlainFp8;
+            const bool disable = AVSG_TEST_CACHE_HINT == 1 || AVSG_TEST_CACHE_HINT == 3;
+            static_assert(kDisableKeyScaleL2 == (AVSG_TEST_CACHE_HINT >= 2));
+#else
+            const bool disable = plainFp8 && expectedPlainFp8;
+            static_assert(!kDisableKeyScaleL2);
+#endif
+            CHECK(policy.disableKeyL2 == (valid && disable));
+            if (valid) {
+                CHECK(lengths.keyReads == tile.bSize);
+            }
+        }
+    };
+    for (const uint32_t batch : {1U, 4U, 8U, 15U, 16U, 17U, 31U, 32U, 33U, 64U, 128U}) {
+        for (const uint32_t q : {1U, 4U}) {
+            const bool measured = batch == 16 || batch == 32;
+            check(Uniform(batch, q, 65536), {batch, q}, measured);
+        }
+    }
+    Tiling tile{16, 1};
+    auto shape = Uniform(16, 1, 65535);
+    check(shape, tile, false);
+    shape = Uniform(16, 1, 65537);
+    check(shape, tile, false);
+    shape = Uniform(16, 1, 65536);
+    --shape.keys.front();
+    ++shape.keys.back(); // The sum still equals 16 * 64K.
+    check(shape, tile, false);
+    shape = Uniform(16, 1, 65536);
+    ++tile.keyStride0;
+    check(shape, tile, false);
+    --tile.keyStride0;
+    ++tile.keyDequantScaleStride0;
+    check(shape, tile, false);
+    --tile.keyDequantScaleStride0;
+    shape.keys.back() = 2047;
+    check(shape, tile, false, false);
+    shape = Uniform(16, 4, 65536);
+    tile.maxSeqlenQ = 4;
+    tile.capacity = 4096;
+    check(shape, tile, false, false);
+}
+
 void CheckInvalidInputs()
 {
     const auto original = Uniform(2, 4, 65536);
@@ -807,6 +873,7 @@ int main()
         CheckDecodeCases(count);
         CheckStripeCutoffs(count);
         CheckQuantizedStripePolicy(count);
+        CheckDecodeCacheHints();
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "
                   << count.ldCases << " LongDecode), " << count.tiles << " reference tiles\n";
