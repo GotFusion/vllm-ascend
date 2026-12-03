@@ -1,0 +1,9 @@
+Ascend 950 QuantLightningIndexerV2 (arch35)
+Source: https://gitcode.com/cann/ops-transformer
+Revision: 9bbc6210ea0f39539d84f7994ad28944bf0c0093
+License: CANN Open Software License Agreement Version 2.0 (../../LICENSE).
+
+arch35/ contains the regular device kernel, Cube, Vector and vector-function
+headers from attention/quant_lightning_indexer_v2/op_kernel/arch35/.
+arch35/common/ comes from attention/lightning_indexer_v2/op_kernel/arch35/common/.
+The relative includes of the shared headers have been adjusted for this layout.
