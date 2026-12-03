@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU replay of long-prefix decode in cann-recipes-infer@42eb92c, including both packed state words."""
+
+import numpy as np
+import torch
+
+TOKEN_MASK = 0x00FFFFFF
+FINGERPRINT_MASK = 0x007FFFFF
+RECORD_SHIFT = 24
+LIVE = 8 << RECORD_SHIFT
+HASH_MULTIPLIER = 2039
+STRIDE_MULTIPLIER = 7
+PROBES = 4
+
+
+def _age(state):
+    """Decrement the first word's lifetime and clamp both signed high bytes at -2."""
+    lifetimes = state >> RECORD_SHIFT
+    lifetimes[:, 0] -= 1
+    state[:] = (np.maximum(lifetimes, -2) << RECORD_SHIFT) | (state & TOKEN_MASK)
+
+
+def _probe(tokens, state, *, insert):
+    capacity = len(state)
+    buckets = (tokens * HASH_MULTIPLIER) & (capacity - 1)
+    stride = ((tokens * STRIDE_MULTIPLIER) & (capacity - 2)) + 1
+    for attempt in range(PROBES):
+        entries = state[buckets, 1]
+        slots = entries & (capacity - 1)
+        records = state[slots, 0]
+        residents = records & TOKEN_MASK
+        if insert:
+            stored = entries & (TOKEN_MASK ^ (capacity - 1))
+            expected = (residents * capacity) & FINGERPRINT_MASK
+            found = (records < 0) | (stored != expected)
+        else:
+            found = (residents == tokens) & (tokens >= 0)
+        if attempt + 1 < PROBES:
+            buckets = np.where(found, buckets, (buckets + stride) & (capacity - 1))
+    return (buckets if insert else slots), found
+
+
+def _victims(state, count):
+    vacant = np.flatnonzero((state[:, 0] & TOKEN_MASK) == TOKEN_MASK)
+    if len(vacant) >= count:
+        return vacant[:count]
+    while True:
+        expired = np.flatnonzero(state[:, 0] < 0)
+        if len(expired) >= count:
+            return expired[:count]
+        _age(state)
+
+
+def _match_request(tokens, state, length, cold, hot, page_size, slots, mapping, counts):
+    capacity = len(state)
+    _age(state)
+    # Protect all rows against eviction before the first request-local allocation.
+    for row in tokens:
+        resident, hit = _probe(row, state, insert=False)
+        state[resident[hit], 0] = LIVE | row[hit]
+
+    hits = 0
+    for t, row in enumerate(tokens):
+        resident, hit = _probe(row, state, insert=False)
+        hits += int(hit.sum())
+        slots[t, hit] = resident[hit]
+        missing = (row >= 0) & ~hit
+        miss_ids = row[missing]
+        count = len(miss_ids)
+        counts[t] = count
+        if count == 0:
+            continue
+        allocated = miss_ids if length <= capacity else _victims(state, count)
+        # Probe every missing token against the same pre-insertion table.
+        buckets, writable = _probe(miss_ids, state, insert=True)
+        slots[t, missing] = allocated
+        state[allocated, 0] = LIVE | miss_ids
+        entries = ((miss_ids[writable] * capacity) & FINGERPRINT_MASK) | allocated[writable]
+        # The source's scalar Scatter visits compacted misses in input order.
+        # Keep the last write to each bucket explicitly for repeated destinations.
+        pending = buckets[writable]
+        unique, last = np.unique(pending[::-1], return_index=True)
+        state[unique, 1] = entries[::-1][last]
+        mapping[t, :count, 0] = cold[miss_ids // page_size] * page_size + miss_ids % page_size
+        mapping[t, :count, 1] = hot[allocated // page_size] * page_size + allocated % page_size
+
+    resident = state[:, 0] & TOKEN_MASK
+    uncommitted = (resident != TOKEN_MASK) & (resident >= length - len(tokens) + 1)
+    state[uncommitted, 0] = TOKEN_MASK
+    return hits
+
+
+def cpu_avsg_match(indices, status, full_pages, hot_pages, cu_seqlens_q, key_lengths, page_size):
+    """Replay one step on CPU; return slots, hits, mapping, counts and a new persistent status tensor."""
+    rows = indices.numpy().reshape(len(indices), -1)
+    batch = len(status)
+    state = status.numpy().copy().reshape(batch, -1, 2)
+    slots = np.full(rows.shape, -1, dtype=np.int32)
+    mapping = np.full((*rows.shape, 2), -1, dtype=np.int32)
+    counts = np.zeros(len(rows), dtype=np.int32)
+    hits = np.zeros(batch, dtype=np.int32)
+    bounds = np.asarray(cu_seqlens_q)
+    for b in range(batch):
+        span = slice(bounds[b], bounds[b + 1])
+        hits[b] = _match_request(
+            rows[span],
+            state[b],
+            int(key_lengths[b]),
+            full_pages[b].numpy(),
+            hot_pages[b].numpy(),
+            page_size,
+            slots[span],
+            mapping[span],
+            counts[span],
+        )
+    outputs = slots[:, None], hits, mapping[:, None], counts[:, None], state.reshape(batch, -1)
+    return tuple(torch.from_numpy(value) for value in outputs)

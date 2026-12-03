@@ -15,6 +15,8 @@ import torch
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import bootstrap_custom_op_env
 
+from .avsg_match_reference import cpu_avsg_match
+
 PAGE = 128
 TOPK = 2048
 HEADS = 32
@@ -124,7 +126,11 @@ class Case:
 
 def check_step(case, query, memory, match_state=None):
     ids = case.reference(query)
-    expected = ids.cpu().long().reshape(case.batch, case.lanes, TOPK)
+    ordered = ids.cpu()
+    expected = ordered.long().reshape(case.batch, case.lanes, TOPK)
+    cpu_reference = cpu_avsg_match(
+        ordered, case.status.cpu(), case.full_pages, case.hot_pages, case.q_prefix.cpu(), case.key_lengths, PAGE
+    )
     slots, hits, plan, counts = (output.cpu() for output in case.run(query))
     if match_state is not None:
         # Original AVSG overwrites IDs with slots and only defines the valid prefix of each copy plan.
@@ -144,6 +150,8 @@ def check_step(case, query, memory, match_state=None):
         valid_pairs = torch.arange(TOPK) < counts.unsqueeze(-1)
         torch.testing.assert_close(plan[valid_pairs], gold_plan.cpu()[valid_pairs])
         torch.testing.assert_close(case.status.cpu(), match_state.cpu())
+    for actual, gold in zip((slots, hits, plan, counts, case.status.cpu()), cpu_reference):
+        torch.testing.assert_close(actual, gold)
     rows = case.batch * case.lanes
     assert slots.shape == (rows, 1, TOPK) and hits.shape == (case.batch,)
     assert plan.shape == (rows, 1, TOPK, 2) and counts.shape == (rows, 1)
