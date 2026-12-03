@@ -19,20 +19,19 @@ constexpr uint32_t kMaxCubes = 64;
 constexpr uint32_t kMaxBatch = 128;
 constexpr uint32_t kMaxDecodeRows = 14;
 constexpr uint32_t kDefaultStripeTopkMultiplier = 4;
-constexpr uint32_t kSingleQueryFp8StripeTopkMultiplier = 2;
+struct StripePolicy {
+    uint32_t topkMultiplier = kDefaultStripeTopkMultiplier;
+    bool tuneSingleQueryFp8 = false;
+};
 
-// FP8 single-row decode crosses over to shard-local top-k at shorter stripes.
-// Profiling builds can vary the threshold independently of the Match handoff.
-template <bool PlainFp8>
-AVSG_SCHED_INLINE uint32_t SelectStripeTopkMultiplier(uint32_t maxQueryRows)
+template <bool PlainFp8> AVSG_SCHED_INLINE StripePolicy QuantizedStripePolicy()
 {
 #if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
     static_assert(AVSG_TEST_STRIPE_TOPK_MULTIPLIER >= 0 && AVSG_TEST_STRIPE_TOPK_MULTIPLIER <= 32,
                   "test stripe multiplier must be between 0 (LongDecode) and 32");
-    (void)maxQueryRows;
-    return AVSG_TEST_STRIPE_TOPK_MULTIPLIER;
+    return {AVSG_TEST_STRIPE_TOPK_MULTIPLIER, false};
 #else
-    return PlainFp8 && maxQueryRows == 1 ? kSingleQueryFp8StripeTopkMultiplier : kDefaultStripeTopkMultiplier;
+    return {kDefaultStripeTopkMultiplier, PlainFp8};
 #endif
 }
 
@@ -42,7 +41,7 @@ enum class Q4Mode { ParallelRows, RetainFour };
 struct Config {
     uint32_t batch, rows, gSize, topk, aicNum, cmpRatio;
     Q4Mode q4Mode = Q4Mode::ParallelRows;
-    uint32_t stripeTopkMultiplier = kDefaultStripeTopkMultiplier;
+    StripePolicy stripePolicy{};
 };
 
 // Instantiate Pointer with const int32_t* on the host or const __gm__ int32_t*
@@ -248,14 +247,19 @@ AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
         }
         ++w.stripes[best].shards;
     }
+    // The tier applies to the whole batch. Only the uniform 64K/eight-shard
+    // FP8 Q=1 batch favored LongDecode; 32K/four shards favored ScoreStripe.
+    constexpr uint32_t profiledTopk = 2048, profiledKeys = 64U * 1024, profiledShards = 8;
+    bool preferLd = c.stripePolicy.tuneSingleQueryFp8 && c.topk == profiledTopk;
     for (uint32_t i = 0; i < w.stripeCount; ++i) {
         const auto& s = w.stripes[i];
         const uint64_t longest = Min(uint64_t(s.keys), uint64_t(CeilDiv(s.maxShards, s.shards)) * kStripeKeys);
-        if (longest > uint64_t(c.stripeTopkMultiplier) * c.topk) {
+        if (longest > uint64_t(c.stripePolicy.topkMultiplier) * c.topk) {
             return false;
         }
+        preferLd = preferLd && s.rows == 1 && s.keys == profiledKeys && s.shards == profiledShards;
     }
-    return true;
+    return !preferLd;
 }
 
 // Split a contiguous set of rows over at most one record per AIV, distributing

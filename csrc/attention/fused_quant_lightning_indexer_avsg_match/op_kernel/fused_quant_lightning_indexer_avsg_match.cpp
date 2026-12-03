@@ -114,7 +114,7 @@ __aicore__ inline void RunQuantized(
     const avsg_v2::Config config{shape.bSize, shape.tSize, shape.gSize, shape.sparseCount, shape.usedCoreNum,
                                  shape.cmpRatio, RETAIN_FOUR ? avsg_v2::Q4Mode::RetainFour
                                                             : avsg_v2::Q4Mode::ParallelRows,
-                                 avsg_v2::SelectStripeTopkMultiplier<std::is_same_v<LiKernel, Fp8>>(shape.maxSeqlenQ)};
+                                 avsg_v2::QuantizedStripePolicy<std::is_same_v<LiKernel, Fp8>>()};
     avsg_v2::CorePlan plan;
     LocalRequests local;
     if (!ValidDecodeLengths(lengths, shape) ||

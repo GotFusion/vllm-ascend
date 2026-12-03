@@ -594,7 +594,7 @@ void CheckStripeCutoffs(RunCounts& count)
             const auto s = Uniform(batch, rows, keys);
             auto cfg = MakeConfig(s, 32, 1, topk, cores, Q4Mode::ParallelRows);
             for (uint32_t multiplier : {0U, 2U, kDefaultStripeTopkMultiplier, 32U}) {
-                cfg.stripeTopkMultiplier = multiplier;
+                cfg.stripePolicy.topkMultiplier = multiplier;
                 const auto plans = Verify(s, cfg, count);
                 CHECK(plans.front().tier == (keysPerShard <= multiplier * topk ? Tier::ScoreStripe : Tier::LongDecode));
             }
@@ -603,33 +603,45 @@ void CheckStripeCutoffs(RunCounts& count)
     // Raising the cost threshold must preserve eligibility and workspace constraints.
     for (const auto& s : {Uniform(1, 1, 8192), Uniform(1, 5, keys), Uniform(cores + 1, 1, keys)}) {
         auto cfg = MakeConfig(s, 32, 1, topk, cores, Q4Mode::ParallelRows);
-        cfg.stripeTopkMultiplier = 32;
+        cfg.stripePolicy.topkMultiplier = 32;
         CHECK(Verify(s, cfg, count).front().tier == Tier::LongDecode);
     }
     const auto s = Uniform(1, 1, keys);
     auto cfg = MakeConfig(s, 64, 1, topk, cores, Q4Mode::ParallelRows);
-    cfg.stripeTopkMultiplier = 32;
+    cfg.stripePolicy.topkMultiplier = 32;
     CHECK(Verify(s, cfg, count).front().tier == Tier::LongDecode);
 }
 
 void CheckQuantizedStripePolicy(RunCounts& count)
 {
-    // With 32 Cubes, B=2 produces 4K-key stripes and B=4 produces 8K-key stripes.
-    for (uint32_t batch : {2U, 4U}) {
-        for (uint32_t rows : {1U, 4U}) {
-            const auto s = Uniform(batch, rows, 65536);
-            auto cfg = MakeConfig(s, 32, 1, 2048, 32, Q4Mode::ParallelRows);
-            for (bool plainFp8 : {false, true}) {
-                cfg.stripeTopkMultiplier = plainFp8 ? SelectStripeTopkMultiplier<true>(rows)
-                                                   : SelectStripeTopkMultiplier<false>(rows);
+    auto mixedLengths = Uniform(4, 1, 65535);
+    mixedLengths.keys.front() = 65536;
+    auto ragged = Uniform(8, 1, 0);
+    ragged.keys = {8192, 16384, 24576, 32768, 49152, 65536, 65536, 98304};
+    struct Case {
+        Shape shape;
+        uint32_t longestStripe;
+        bool allRequestsTuned;
+    };
+    const Case cases[] = {
+        {Uniform(2, 1, 65536), 4096, false}, // 16 shards per request
+        {Uniform(4, 1, 65536), 8192, true},  // 8 shards per request
+        {Uniform(4, 4, 65536), 8192, false},
+        {Uniform(8, 1, 32768), 8192, false}, // 4 shards per request, same stripe length
+        {Uniform(4, 1, 65535), 8192, false}, // same aligned lengths but different valid key counts
+        {mixedLengths, 8192, false},          // a single 64K request cannot switch the whole batch
+        {ragged, 12288, false},               // the two 64K requests each receive six shards
+    };
+    for (const auto& sample : cases) {
+        for (bool plainFp8 : {false, true}) {
+            auto cfg = MakeConfig(sample.shape, 32, 1, 2048, 32, Q4Mode::ParallelRows);
+            cfg.stripePolicy = plainFp8 ? QuantizedStripePolicy<true>() : QuantizedStripePolicy<false>();
 #if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
-                CHECK(cfg.stripeTopkMultiplier == AVSG_TEST_STRIPE_TOPK_MULTIPLIER);
-                const bool expectStripe = batch <= AVSG_TEST_STRIPE_TOPK_MULTIPLIER;
+            const bool expectStripe = sample.longestStripe <= AVSG_TEST_STRIPE_TOPK_MULTIPLIER * cfg.topk;
 #else
-                const bool expectStripe = batch == 2 || !plainFp8 || rows != 1;
+            const bool expectStripe = sample.longestStripe <= 8192 && !(plainFp8 && sample.allRequestsTuned);
 #endif
-                CHECK(Verify(s, cfg, count).front().tier == (expectStripe ? Tier::ScoreStripe : Tier::LongDecode));
-            }
+            CHECK(Verify(sample.shape, cfg, count).front().tier == (expectStripe ? Tier::ScoreStripe : Tier::LongDecode));
         }
     }
 }
