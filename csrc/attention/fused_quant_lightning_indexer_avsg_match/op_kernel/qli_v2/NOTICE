@@ -7,3 +7,15 @@ arch35/ contains the regular device kernel, Cube, Vector and vector-function
 headers from attention/quant_lightning_indexer_v2/op_kernel/arch35/.
 arch35/common/ comes from attention/lightning_indexer_v2/op_kernel/arch35/common/.
 The relative includes of the shared headers have been adjusted for this layout.
+
+Local integration changes:
+- QLIV2Preload consumes the fused device scheduler's inclusive split, reduction
+  and workspace layout. All Vector lanes publish their stripes or partial TopK
+  before the assigned reducer consumes the shared scores or LD candidates.
+- Cube and Vector use the same M tile capacity derived from the query head
+  count. The 950 decode Cube's 256-key L1 prefetch remains upstream behavior.
+- Vector scratch can share a retained-row pool. Final owners deliver the
+  ordered indices to Match in UB. Other producers publish to GM. LD sizes its
+  gather window against the remaining UB and addresses strided shard rows.
+- The default cache policy is upstream's. Test builds can bypass L2 for key
+  reads (AVSG_TEST_CACHE_HINT bit 0) and FP8 key scale reads (bit 1).

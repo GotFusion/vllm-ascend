@@ -16,7 +16,7 @@ def prepare_outputs(tmp_path_factory):
         '#include "avsg_match_outputs.h"\n'
         "#include <torch/library.h>\n"
         "TORCH_LIBRARY(avsg_meta_ut, m) {\n"
-        '    m.def("prepare", &vllm_ascend::avsg::prepare_avsg_match_outputs);\n'
+        "    m.def(vllm_ascend::avsg::kFusedQuantIndexerMatchSchema, &vllm_ascend::avsg::prepare_avsg_match_outputs);\n"
         "}\n"
     )
     op_dir = Path(__file__).resolve().parents[3] / "csrc/attention/fused_quant_lightning_indexer_avsg_match"
@@ -27,10 +27,10 @@ def prepare_outputs(tmp_path_factory):
         build_directory=str(build),
         is_python_module=False,
     )
-    return torch.ops.avsg_meta_ut.prepare
+    return torch.ops.avsg_meta_ut.npu_fused_quant_lightning_indexer_avsg_match
 
 
-def meta_inputs(batch=1, queries=1, capacity=4096):
+def meta_inputs(batch=1, queries=1, capacity=4096, device="meta"):
     rows = batch * queries
     pages = 512
     shapes = [
@@ -39,23 +39,21 @@ def meta_inputs(batch=1, queries=1, capacity=4096):
         (rows, 32),
         (rows, 32),
         (pages * batch, 128, 1),
-        (batch,),
+        (batch + 1,),
         (batch,),
         (batch, pages),
         (batch, capacity // 128),
         (batch, 2 * capacity),
     ]
-    dtypes = [torch.float8_e4m3fn] * 2 + [torch.bfloat16] + [torch.float32] * 2 + [torch.int32] * 5
-    return [torch.empty(shape, dtype=dtype, device="meta") for shape, dtype in zip(shapes, dtypes)]
+    dtypes = [torch.float8_e4m3fn] * 2 + [torch.float32] * 3 + [torch.int32] * 5
+    return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype in zip(shapes, dtypes)]
 
 
-@pytest.mark.parametrize("include_query_start", [False, True], ids=["ends", "prefix"])
-@pytest.mark.parametrize(("batch", "queries", "capacity"), [(1, 1, 4096), (8, 1, 8192), (8, 4, 8192)])
-def test_avsg_output_contract(prepare_outputs, batch, queries, capacity, include_query_start):
+@pytest.mark.parametrize("batch", [1, 8])
+@pytest.mark.parametrize(("queries", "capacity"), [(1, 4096), (1, 8192), (4, 8192)])
+def test_avsg_output_contract(prepare_outputs, batch, queries, capacity):
     rows = batch * queries
     inputs = meta_inputs(batch, queries, capacity)
-    if include_query_start:
-        inputs[5] = inputs[5].new_empty(batch + 1)
     slots, hits, mapping, counts = prepare_outputs(*inputs)
     assert [x.shape for x in (slots, hits, mapping, counts)] == [
         (rows, 1, 2048),
@@ -70,10 +68,10 @@ def test_avsg_output_contract(prepare_outputs, batch, queries, capacity, include
     ("index", "change", "message"),
     [
         (0, lambda x: x.to(torch.bfloat16), "FP8"),
-        (2, lambda x: x.to(torch.float32), "weights"),
+        (2, lambda x: x.to(torch.bfloat16), "weights"),
         (4, lambda x: x.squeeze(-1), "key_dequant_scale"),
-        (5, lambda x: x.unsqueeze(0), "lengths"),
-        (5, lambda x: x.new_empty(x.numel() + 2), "lengths"),
+        (5, lambda x: x.unsqueeze(0), "cu_seqlens_q"),
+        (5, lambda x: x[:-1], "cu_seqlens_q"),
         (7, lambda x: x[:, :1], "full block table"),
         (9, lambda x: x[:, :-1], "status must have shape"),
         (9, lambda x: torch.empty_like(x).repeat_interleave(2, dim=1)[:, ::2], "contiguous"),
@@ -89,3 +87,84 @@ def test_avsg_rejects_malformed_tensors(prepare_outputs, index, change, message)
 def test_avsg_rejects_four_queries_in_4k(prepare_outputs):
     with pytest.raises(RuntimeError, match="Q=4 with 8K"):
         prepare_outputs(*meta_inputs(1, 4, 4096))
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"quant_mode": 2},
+        {"quant_mode": 3},
+        {"quant_mode": 4},
+        {"quant_mode": 5},
+        {"topk": 1024},
+        {"mask_mode": 0},
+        {"cmp_ratio": 4},
+        {"selection_topk_block_size": 2},
+        {"clear_mtp_tail": False},
+        {"seqused_q": torch.empty(1, dtype=torch.int32, device="meta")},
+        {"cmp_residual_k": torch.empty(1, dtype=torch.int32, device="meta")},
+    ],
+)
+def test_unavailable_modes_are_rejected(prepare_outputs, kwargs):
+    with pytest.raises(RuntimeError, match="supported attributes|must be None"):
+        prepare_outputs(*meta_inputs(), **kwargs)
+
+
+def test_explicit_defaults_and_page_views(prepare_outputs):
+    inputs = meta_inputs()
+    for index in (1, 4):
+        shape = inputs[index].shape
+        inputs[index] = inputs[index].new_empty((2 * shape[0] + 1, *shape[1:]))[1::2]
+        assert not inputs[index].is_contiguous() and inputs[index].storage_offset() > 0
+    outputs = prepare_outputs(
+        *inputs,
+        1,
+        seqused_q=None,
+        cmp_residual_k=None,
+        topk=2048,
+        mask_mode=3,
+        cmp_ratio=1,
+        selection_topk_block_size=1,
+        clear_mtp_tail=True,
+    )
+    assert outputs[0].shape == (1, 1, 2048)
+
+
+@pytest.mark.parametrize("index", [1, 4])
+def test_overlapping_pages(prepare_outputs, index):
+    inputs = meta_inputs()
+    tensor = inputs[index]
+    inputs[index] = tensor.as_strided(tensor.shape, (1, *tensor.stride()[1:]))
+    with pytest.raises(RuntimeError, match="non-overlapping pages"):
+        prepare_outputs(*inputs)
+
+
+def test_noncontiguous_inner_key(prepare_outputs):
+    inputs = meta_inputs()
+    inputs[1] = inputs[1].transpose(1, 3)
+    with pytest.raises(RuntimeError, match="contiguous page contents"):
+        prepare_outputs(*inputs)
+
+
+def test_match_ub_budget(prepare_outputs):
+    inputs = meta_inputs(1, 4, 8192)
+    inputs[7] = inputs[7].new_empty((1, 32768))
+    with pytest.raises(RuntimeError, match="UB budget"):
+        prepare_outputs(*inputs)
+
+
+def test_status_alias_on_paged_scale(prepare_outputs):
+    inputs = meta_inputs(device="cpu")
+    page_count = inputs[4].shape[0]
+    state_words = inputs[9].numel()
+    # A contiguous status can live in the gap after scale page 0. Moving it
+    # one element left makes it overwrite that page's last FP32 scale.
+    pitch = state_words + 128
+    backing = torch.empty((page_count, pitch), dtype=torch.float32)
+    inputs[4] = backing[:, :128].unsqueeze(-1)
+    base = backing.view(torch.int32).view(-1)
+    inputs[9] = base[128:pitch].view_as(inputs[9])
+    assert prepare_outputs(*inputs)[0].shape == (1, 1, 2048)
+    inputs[9] = base[127 : pitch - 1].view_as(inputs[9])
+    with pytest.raises(RuntimeError, match="status must not overlap"):
+        prepare_outputs(*inputs)

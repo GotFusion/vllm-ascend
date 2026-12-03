@@ -12,28 +12,35 @@ namespace optiling {
 namespace {
 using namespace avsg_match;
 
-constexpr int64_t kSmallCache = 4096;
-constexpr int64_t kLargeCache = 8192;
-constexpr int64_t kInvalidToken = 0x00ffffff;  // Reserved by the AVSG packed status word.
-constexpr uint32_t kCausalMask = 3;
 constexpr uint32_t kQueriesPerCubeTile = 4;
 constexpr uint32_t kVectorsPerCube = 2;
-constexpr uint64_t kUbAlignment = 32;
 
-uint64_t Align32(uint64_t count)
+// Some ACLNN launchers omit view strides from the tiling context. In that
+// case the adapter provides the actual page stride as an attribute.
+bool ReadPageStride(gert::TilingContext* context, Input index, int64_t attr, uint32_t& result)
 {
-    return (count + kUbAlignment - 1) / kUbAlignment * kUbAlignment;
-}
-
-// Match holds the selected IDs, counts, packed status and page tables in UB
-// alongside nested probe, eviction and compaction scratch. Each table length is
-// padded to 32 *entries* by the AVSG vector kernel.
-uint64_t MatchUbBytes(uint64_t fullPages, uint64_t capacity, uint64_t requestsPerCore, uint64_t queries)
-{
-    constexpr uint64_t kScratchBytesPerTopKItem = 64;
-    return kUbAlignment + kTopK * sizeof(int32_t) + Align32(requestsPerCore * sizeof(int32_t)) +
-           Align32(queries * requestsPerCore * sizeof(int32_t)) + capacity * 2 * sizeof(int32_t) +
-           (Align32(fullPages) + Align32(capacity / kPage)) * sizeof(int32_t) + kTopK * kScratchBytesPerTopKItem;
+    const auto& shape = context->GetInputShape(index)->GetOriginShape();
+    const auto* strides = context->GetRequiredInputStride(index);
+    if (strides == nullptr || strides->GetDimNum() == 0) {
+        strides = context->GetInputStride(index);
+    }
+    const bool hasStrides = strides != nullptr && strides->GetDimNum() != 0;
+    if (hasStrides && strides->GetDimNum() != shape.GetDimNum()) {
+        return false;
+    }
+    int64_t denseStride = 1;
+    for (size_t axis = shape.GetDimNum() - 1; axis > 0; --axis) {
+        if (hasStrides && shape.GetDim(axis) != 1 && strides->GetStride(axis) != denseStride) {
+            return false;
+        }
+        denseStride *= shape.GetDim(axis);
+    }
+    const int64_t stride = hasStrides ? strides->GetStride(0) : (attr ? attr : denseStride);
+    if (stride < denseStride || stride > UINT32_MAX || (attr != 0 && attr != stride)) {
+        return false;
+    }
+    result = static_cast<uint32_t>(stride);
+    return true;
 }
 
 ge::graphStatus Tile(gert::TilingContext* context)
@@ -41,20 +48,40 @@ ge::graphStatus Tile(gert::TilingContext* context)
     if (context == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    constexpr std::array<size_t, NumInputs> ranks{3, 4, 2, 2, 3, 1, 1, 2, 2, 2};
-    constexpr std::array<ge::DataType, NumInputs> types{
-        ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN, ge::DT_BF16, ge::DT_FLOAT, ge::DT_FLOAT,
+    const auto* attrs = context->GetAttrs();
+    if (attrs == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const auto* quantMode = attrs->GetInt(QuantMode);
+    const auto* topk = attrs->GetInt(TopK);
+    const auto* maskMode = attrs->GetInt(MaskMode);
+    const auto* cmpRatio = attrs->GetInt(CmpRatio);
+    const auto* selectionBlock = attrs->GetInt(SelectionBlockSize);
+    const auto* clearMtpTail = attrs->GetAttrPointer<bool>(ClearMtpTail);
+    const auto* keyStrideAttr = attrs->GetInt(KeyStride);
+    const auto* scaleStrideAttr = attrs->GetInt(KeyScaleStride);
+    OP_CHECK_IF(quantMode == nullptr || topk == nullptr || maskMode == nullptr || cmpRatio == nullptr ||
+                    selectionBlock == nullptr || clearMtpTail == nullptr || keyStrideAttr == nullptr ||
+                    scaleStrideAttr == nullptr ||
+                    !Fp8DecodeAttrs(*quantMode, *topk, *maskMode, *cmpRatio, *selectionBlock, *clearMtpTail) ||
+                    context->GetOptionalInputShape(UsedQueries) != nullptr ||
+                    context->GetOptionalInputShape(CompressionResidual) != nullptr,
+                OP_LOGE(context->GetNodeName(), "Expected FP8 causal decode without padding or compression."),
+                return ge::GRAPH_FAILED);
+    constexpr std::array<size_t, UsedQueries> ranks{3, 4, 2, 2, 3, 1, 1, 2, 2, 2};
+    constexpr std::array<ge::DataType, UsedQueries> types{
+        ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
         ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32};
-    for (size_t i = 0; i < NumInputs; ++i) {
+    for (size_t i = 0; i < ranks.size(); ++i) {
         const auto* input = context->GetInputShape(i);
         const auto* desc = context->GetInputDesc(i);
-        OP_CHECK_IF(input == nullptr || desc == nullptr || input->GetStorageShape().GetDimNum() != ranks[i] ||
+        OP_CHECK_IF(input == nullptr || desc == nullptr || input->GetOriginShape().GetDimNum() != ranks[i] ||
                         desc->GetDataType() != types[i],
                     OP_LOGE(context->GetNodeName(), "Input %zu has an invalid rank or dtype.", i),
                     return ge::GRAPH_FAILED);
     }
     const auto shape = [context](Input input) -> const gert::Shape& {
-        return context->GetInputShape(input)->GetStorageShape();
+        return context->GetInputShape(input)->GetOriginShape();
     };
     const int64_t rows = shape(Query).GetDim(0);
     const int64_t batch = shape(KeyLengths).GetDim(0);
@@ -62,7 +89,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const int64_t pages = shape(Key).GetDim(0);
     const int64_t fullPages = shape(FullTable).GetDim(1);
     const int64_t hotPages = shape(HotTable).GetDim(1);
-    OP_CHECK_IF(batch <= 0 || rows <= 0 || rows > INT32_MAX || rows % batch != 0 ||
+    OP_CHECK_IF(batch <= 0 || batch > kMaxBatch || rows <= 0 || rows > INT32_MAX || rows % batch != 0 ||
                     (rows / batch != 1 && rows / batch != 4),
                 OP_LOGE(context->GetNodeName(), "Expected one or four query rows per request."), return ge::GRAPH_FAILED);
     const int64_t queries = rows / batch;
@@ -81,16 +108,29 @@ ge::graphStatus Tile(gert::TilingContext* context)
     OP_CHECK_IF(shape(Query) != gert::Shape({rows, kHeads, kDim}) || shape(Key) != gert::Shape({pages, kPage, 1, kDim}) ||
                     shape(Weights) != rowHeads || shape(QueryScale) != rowHeads ||
                     shape(KeyScale) != gert::Shape({pages, kPage, 1}) ||
-                    (queryBoundaryCount != batch && queryBoundaryCount != batch + 1) ||
+                    queryBoundaryCount != batch + 1 ||
                     shape(FullTable).GetDim(0) != batch || shape(HotTable).GetDim(0) != batch ||
                     shape(Status) != gert::Shape({batch, 2 * capacity}),
                 OP_LOGE(context->GetNodeName(), "Inconsistent FP8 indexer, page table or AVSG status shapes."),
                 return ge::GRAPH_FAILED);
+    uint32_t keyStride = 0;
+    uint32_t scaleStride = 0;
+    OP_CHECK_IF(!ReadPageStride(context, Key, *keyStrideAttr, keyStride) ||
+                    !ReadPageStride(context, KeyScale, *scaleStrideAttr, scaleStride),
+                OP_LOGE(context->GetNodeName(), "Expected packed page contents and a valid K/scale page stride."),
+                return ge::GRAPH_FAILED);
+    const auto* stateStride = context->GetRequiredInputStride(Status);
+    if (stateStride != nullptr && stateStride->GetDimNum() > 0) {
+        OP_CHECK_IF(stateStride->GetDimNum() != 2 || stateStride->GetStride(1) != 1 ||
+                        (batch > 1 && stateStride->GetStride(0) != 2 * capacity),
+                    OP_LOGE(context->GetNodeName(), "status must be contiguous for in-place writes."),
+                    return ge::GRAPH_FAILED);
+    }
     const auto expected = OutputShapes(rows, batch, shape(Status));
     for (size_t i = 0; i < expected.size(); ++i) {
         const auto* output = context->GetOutputShape(i);
         const auto* desc = context->GetOutputDesc(i);
-        OP_CHECK_IF(output == nullptr || desc == nullptr || output->GetStorageShape() != expected[i] ||
+        OP_CHECK_IF(output == nullptr || desc == nullptr || output->GetOriginShape() != expected[i] ||
                         desc->GetDataType() != ge::DT_INT32,
                     OP_LOGE(context->GetNodeName(), "Output %zu has an invalid shape or dtype.", i),
                     return ge::GRAPH_FAILED);
@@ -105,13 +145,12 @@ ge::graphStatus Tile(gert::TilingContext* context)
     OP_CHECK_IF(aic == 0 || aiv == 0, OP_LOGE(context->GetNodeName(), "Missing mixed AIC/AIV cores."),
                 return ge::GRAPH_FAILED);
     const uint32_t blocks = platform.CalcTschBlockDim(aiv, aic, aiv);
-    OP_CHECK_IF(blocks == 0 || blocks > aic || blocks > aiv / kVectorsPerCube,
+    OP_CHECK_IF(blocks == 0 || blocks > kMaxCubes || blocks > aic || blocks > aiv / kVectorsPerCube,
                 OP_LOGE(context->GetNodeName(), "Invalid AIC:2AIV launch geometry."), return ge::GRAPH_FAILED);
     const uint32_t vectorCores = blocks * kVectorsPerCube;
     uint64_t ub = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
-    const uint64_t perCore = (batch + vectorCores - 1) / vectorCores;
-    OP_CHECK_IF(ub > UINT32_MAX || MatchUbBytes(fullPages, capacity, perCore, queries) > ub,
+    OP_CHECK_IF(ub < kArch35UbBytes || ub > UINT32_MAX || MatchUbBytes(fullPages, capacity, queries) > ub,
                 OP_LOGE(context->GetNodeName(), "Page tables and AVSG scratch exceed per-core UB."),
                 return ge::GRAPH_FAILED);
 
@@ -124,8 +163,8 @@ ge::graphStatus Tile(gert::TilingContext* context)
     tile.set_s1Size(queries);
     tile.set_s2Size(maxLength);
     tile.set_sparseCount(kTopK);
-    tile.set_keyStride0(kPage * kDim);
-    tile.set_keyDequantScaleStride0(kPage);
+    tile.set_keyStride0(keyStride);
+    tile.set_keyDequantScaleStride0(scaleStride);
     tile.set_usedCoreNum(blocks);
     tile.set_blockSize(kPage);
     tile.set_maxBlockNumPerBatch(fullPages);
@@ -133,20 +172,31 @@ ge::graphStatus Tile(gert::TilingContext* context)
     tile.set_capacity(capacity);
     tile.set_ubBytes(static_cast<uint32_t>(ub));
     tile.set_vectorCores(vectorCores);
-    tile.set_hasQueryStart(queryBoundaryCount == batch + 1);
+    tile.set_hasQueryStart(1);
+    tile.set_cmpRatio(*cmpRatio);
+    tile.set_returnValue(0);
+    tile.set_maxSeqlenQ(queries);
+    tile.set_quantMode(*quantMode);
 
     auto* raw = context->GetRawTilingData();
     auto* workspace = context->GetWorkspaceSizes(1);
     OP_CHECK_IF(raw == nullptr || raw->GetCapacity() < tile.GetDataSize() || workspace == nullptr,
                 OP_LOGE(context->GetNodeName(), "Missing tiling or workspace buffer."), return ge::GRAPH_FAILED);
-    // One FP16 score tile per cube core. The page-aligned context already
-    // includes the padding required by QLI's 128-column score tile.
-    workspace[0] = platform.GetLibApiWorkSpaceSize() +
-                   static_cast<size_t>(blocks) * kQueriesPerCubeTile * maxLength * sizeof(uint16_t);
+    // Workspace order matches the MIX entry and QLIV2Preload. ScoreStripe
+    // has at most one M tile per participating request (<= blocks), while
+    // LongDecode assigns one score slab per Cube. A Cube can contribute to
+    // at most two split M tiles: the first and last tiles of its interval.
+    const uint64_t idsBytes = uint64_t(rows) * kTopK * sizeof(int32_t);
+    const uint64_t scoreBytes = uint64_t(blocks) * kQueriesPerCubeTile * maxLength * sizeof(uint16_t);
+    const uint64_t ldElements = uint64_t(2) * blocks * kQueriesPerCubeTile * kTopK;
+    workspace[0] = platform.GetLibApiWorkSpaceSize() + idsBytes + scoreBytes +
+                   ldElements * (sizeof(uint16_t) + sizeof(int32_t));
     tile.SaveToBuffer(raw->GetData(), raw->GetCapacity());
     raw->SetDataSize(tile.GetDataSize());
     context->SetBlockDim(blocks);
-    context->SetTilingKey(0);
+    // Decimal fields: quantization mode, paged K, query layout TND, key layout PA_BBND.
+    constexpr uint64_t kPagedTndPaBbnd = 112;
+    context->SetTilingKey(*quantMode * 1000 + kPagedTndPaBbnd);
     context->SetScheduleMode(1);
     return ge::GRAPH_SUCCESS;
 }

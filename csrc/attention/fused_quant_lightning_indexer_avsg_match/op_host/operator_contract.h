@@ -6,13 +6,14 @@
 #include <cstdint>
 
 #include "exe_graph/runtime/shape.h"
+#include "avsg_fused_contract.h"
 
 namespace avsg_match {
-enum Input : size_t { Query, Key, Weights, QueryScale, KeyScale, QueryBoundaries, KeyLengths, FullTable, HotTable, Status, NumInputs };
-constexpr int64_t kPage = 128;
-constexpr int64_t kTopK = 2048;
-constexpr int64_t kHeads = 32;
-constexpr int64_t kDim = 128;
+enum Input : size_t {
+    Query, Key, Weights, QueryScale, KeyScale, QueryBoundaries, KeyLengths, FullTable, HotTable, Status,
+    UsedQueries, CompressionResidual
+};
+enum Attr : size_t { QuantMode, TopK, MaskMode, CmpRatio, SelectionBlockSize, ClearMtpTail, KeyStride, KeyScaleStride };
 constexpr size_t kNumOutputs = 5;
 
 inline std::array<gert::Shape, kNumOutputs> OutputShapes(int64_t rows, int64_t batch, const gert::Shape& status)

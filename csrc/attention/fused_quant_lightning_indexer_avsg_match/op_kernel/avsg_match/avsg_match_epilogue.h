@@ -21,14 +21,9 @@ struct AvsgMatchTilingData {
     static constexpr int64_t headnum = 1;
     static constexpr int64_t topk = 2048;
 
-    int64_t stageOneUsedCoreNum;
-    int64_t stageOneMainCoreBsLoopNum;
-    int64_t stageOneTailCoreBsLoopNum;
     int64_t fullMaxBlockNum;
     int64_t selMaxBlockNum;
     int64_t batchsize;
-    bool hasQueryStart;
-    int64_t t;
     int64_t statesize;
     int64_t ubSize;
 };
@@ -39,41 +34,23 @@ struct AvsgMatchTilingData {
 #include "avsg_match_split_bs_reuse_vec.h"
 
 namespace AvsgMatchNs {
-// Each worker owns complete requests. With a local Q=1 row, the producing
-// even-numbered AIV owns request blockIdx/2. Otherwise IDs arrive through GM.
+// Match consumes every row of a request on the scheduler-selected AIV. A
+// worker can own several disjoint GM-backed requests and reuses its buffers.
 __aicore__ inline void RunAvsgMatch(
     AscendC::TPipe* pipe, GM_ADDR hotBlockTable, GM_ADDR status, GM_ADDR statusOut, GM_ADDR sparseIndices,
-    GM_ADDR fullBlockTable, GM_ADDR keyLengths, GM_ADDR queryBoundaries, bool hasQueryStart,
+    GM_ADDR slots, GM_ADDR fullBlockTable, GM_ADDR keyLengths, GM_ADDR queryBoundaries,
     GM_ADDR hits, GM_ADDR copyMapping, GM_ADDR copyCount,
-    uint32_t batch, uint32_t queryRows, uint32_t fullPagesPerRequest, uint32_t capacity, uint32_t ubBytes,
-    uint32_t vectorCores, avsg_fusion::LocalTopkRow *localRow)
+    uint32_t batch, uint32_t fullPagesPerRequest, uint32_t capacity, uint32_t ubBytes,
+    const uint8_t* requests, uint32_t count, avsg_fusion::LocalTopkRow* localRow)
 {
-    if (batch == 0 || vectorCores == 0) {
-        return;
-    }
-    const uint32_t requestsPerCore = (batch - 1) / vectorCores + 1;
-    const uint32_t activeCores = (batch - 1) / requestsPerCore + 1;
-    const uint32_t worker = localRow == nullptr ? AscendC::GetBlockIdx() : AscendC::GetBlockIdx() / 2;
-    if (worker >= activeCores) {
-        return;
-    }
-
-    AvsgMatchTilingData config;
-    config.stageOneUsedCoreNum = activeCores;
-    config.stageOneMainCoreBsLoopNum = requestsPerCore;
-    config.stageOneTailCoreBsLoopNum = batch - (activeCores - 1) * requestsPerCore;
-    config.fullMaxBlockNum = fullPagesPerRequest;
-    config.selMaxBlockNum = capacity / AvsgMatchTilingData::selKvBlockSize;
-    config.batchsize = batch;
-    config.hasQueryStart = hasQueryStart;
-    config.t = queryRows;
-    config.statesize = capacity;
-    config.ubSize = ubBytes;
-
+    const AvsgMatchTilingData config{fullPagesPerRequest, capacity / AvsgMatchTilingData::selKvBlockSize,
+                                     batch, capacity, ubBytes};
     AvsgMatchSplitBsReuseVec match(pipe, &config, localRow);
-    match.Init(hotBlockTable, status, statusOut, sparseIndices, fullBlockTable, keyLengths, queryBoundaries, hits,
-               copyMapping, copyCount, worker);
-    match.Process();
+    match.Init(hotBlockTable, status, statusOut, sparseIndices, slots, fullBlockTable, keyLengths, queryBoundaries,
+               hits, copyMapping, copyCount);
+    for (uint32_t i = 0; i < count; ++i) {
+        match.Process(requests[i]);
+    }
 }
 } // namespace AvsgMatchNs
 #endif // VLLM_ASCEND_AVSG_MATCH_EPILOGUE_H

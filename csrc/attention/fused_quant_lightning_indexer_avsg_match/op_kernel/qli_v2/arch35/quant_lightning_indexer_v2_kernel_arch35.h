@@ -24,7 +24,7 @@
 #include "quant_lightning_indexer_v2_common_arch35.h"
 #include "quant_lightning_indexer_v2_service_vector_arch35.h"
 #include "quant_lightning_indexer_v2_service_cube_arch35.h"
-#include "../quant_lightning_indexer_v2_metadata_common.h"
+#include "../../avsg_v2_scheduler.h"
 
 #include "common/lightning_indexer_v2_kernel_base_arch35.h"
 
@@ -63,11 +63,11 @@ public:
     __aicore__ inline QLIV2Preload(){};
     __aicore__ inline void Init(__gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* weights,
                                 __gm__ uint8_t* queryScale, __gm__ uint8_t* keyScale, __gm__ uint8_t* cuSeqlensQ,
-                                __gm__ uint8_t* cuSeqlensK, __gm__ uint8_t* sequsedQ, __gm__ uint8_t* qliV2SequsedK,
+                                __gm__ uint8_t* sequsedQ, __gm__ uint8_t* qliV2SequsedK,
                                 __gm__ uint8_t* qliV2CmpResidualK, __gm__ uint8_t* blockTable,
-                                __gm__ uint8_t* outputIdxOffset, __gm__ uint8_t* metadata,
-                                __gm__ uint8_t* sparseIndices, __gm__ uint8_t* sparseValues, __gm__ uint8_t* workspace,
-                                const QLIV2TilingData* __restrict tiling, TPipe* tPipe);
+                                __gm__ uint8_t* sparseIndices, __gm__ uint8_t* workspace,
+                                const QLIV2TilingData* __restrict tiling, TPipe* tPipe,
+                                const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained);
     __aicore__ inline void Process();
 
     // =================================类型定义区=================================
@@ -116,7 +116,8 @@ protected:
     uint64_t indiceOutCoreOffset = 0ULL;
     uint64_t valueOutCoreOffset = 0ULL;
     uint64_t outputIdxCoreOffset = 0ULL;
-    bool isUsedCoreEqZero = false;
+    const avsg_v2::CorePlan* plan;
+    GlobalTensor<SCORE_T> scores;
     bool isOutputIdxOffsetValid = false;
     bool hasCuSeqlensQ = false;
     bool hasCuSeqlensK = false;
@@ -131,7 +132,6 @@ protected:
     GlobalTensor<bfloat16_t> mxKeyScaleGmBf16;
     GlobalTensor<SCALE_T> qScaleGm;
     GlobalTensor<SCALE_T> kScaleGm;
-    GlobalTensor<uint32_t> metadataGm;
 
     GlobalTensor<int32_t> indiceOutGm;
     GlobalTensor<bfloat16_t> valueOutGm;
@@ -147,7 +147,6 @@ protected:
     // aic、aiv核信息
     uint32_t qliV2BlockIndex = 0U;
     uint32_t qliV2AiCoreIndex = 0U;
-    uint32_t usedCoreNum = 0U;
 
     QLIV2Common::ConstInfo qliV2KernelConstInfo{};
     TempLoopInfo qliV2LoopInfo{};
@@ -160,16 +159,11 @@ protected:
     __aicore__ inline void InitActualSeqLen(__gm__ uint8_t* cuSeqlensQ, __gm__ uint8_t* cuSeqlensK,
                                             __gm__ uint8_t* sequsedQ, __gm__ uint8_t* qliV2SequsedK,
                                             __gm__ uint8_t* qliV2CmpResidualK);
-    // ================================Split Core================================
-    __aicore__ inline void SplitCoreByAICPU(uint32_t cubeCoreIdx, uint32_t vecCoreIdx,
-                                            GlobalTensor<uint32_t>& metadataGm);
-    __aicore__ inline uint32_t GetS2BaseBlockNumOnMask(uint32_t s1gIdx, uint32_t actS1Size, uint32_t actS2SizeOrig);
     // ================================Process functions================================
     __aicore__ inline void ProcessMain();
     __aicore__ inline void ProcessBaseBlock(uint32_t loop, uint64_t s2LoopIdx, QLIV2Common::RunInfo qliV2KernelRunInfo,
                                             uint32_t qScaleLoop, uint32_t kScaleLoop);
     __aicore__ inline void ProcessDecode();
-    __aicore__ inline void ProcessInvalid();
     // ================================Params Calc=====================================
     __aicore__ inline void CalcGS1LoopParams(uint32_t bN2Idx);
     __aicore__ inline void GetBN2Idx(uint32_t bN2Idx);
@@ -192,7 +186,6 @@ protected:
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::InitTilingData(const QLIV2TilingData* __restrict tilingData)
 {
-    usedCoreNum = tilingData->usedCoreNum;
     qliV2KernelConstInfo.batchSize = tilingData->bSize;
     qliV2KernelConstInfo.qHeadNum = qliV2KernelConstInfo.gSize = tilingData->gSize;
     qliV2KernelConstInfo.kSeqSize = tilingData->s2Size;
@@ -224,6 +217,9 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::InitTilingData(const QLIV2TilingDat
         qliV2KernelConstInfo.mBaseSizeMax = M_BASE_SIZE;
     }
     qliV2KernelConstInfo.mBaseSize = qliV2KernelConstInfo.s1BaseSize * qliV2KernelConstInfo.gSize;
+    // Reserve Fixpipe UB for the supported head count on both Cube and Vector.
+    // The physical row capacity on each lane is half a full M tile (including the Q tail).
+    qliV2KernelConstInfo.mBaseSizeMax = qliV2KernelConstInfo.mBaseSize;
     qliV2KernelConstInfo.mAlignSize = 2 * qliV2KernelConstInfo.gSize;
     qliV2KernelConstInfo.s2BaseSize = S2_BASE_SIZE;
     qliV2KernelConstInfo.returnValue = tilingData->returnValue;
@@ -303,133 +299,6 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::GetS1S2ActualSeqLen(uint32_t bIdx, 
 }
 
 template <typename QLIV2T>
-__aicore__ inline uint32_t QLIV2Preload<QLIV2T>::GetS2BaseBlockNumOnMask(uint32_t s1gIdx, uint32_t actS1Size,
-                                                                         uint32_t actS2SizeOrig)
-{
-    return LIV2Common::GetMaskedS2BaseBlockNum(s1gIdx, actS1Size, actS2SizeOrig, qliV2KernelConstInfo.s1BaseSize,
-                                               qliV2KernelConstInfo.cmpRatio, qliV2KernelConstInfo.s2BaseSize,
-                                               &qliV2LoopInfo.validS2Len);
-}
-
-template <typename QLIV2T>
-__aicore__ inline void QLIV2Preload<QLIV2T>::SplitCoreByAICPU(uint32_t cubeCoreIdx, uint32_t vecCoreIdx,
-                                                              GlobalTensor<uint32_t>& metadataGm)
-{
-    const uint32_t aicNum = GetBlockNum();
-    uint32_t qliV2CoreEnableIndex = GetAttrAbsIndex(cubeCoreIdx, QLI_V2_CORE_ENABLE_INDEX, aicNum);
-    uint32_t qliV2BN2StartIndex = GetAttrAbsIndex(cubeCoreIdx, QLI_V2_BN2_START_INDEX, aicNum);
-    uint32_t qliV2MStartIndex = GetAttrAbsIndex(cubeCoreIdx, QLI_V2_M_START_INDEX, aicNum);
-    uint32_t qliV2S2StartIndex = GetAttrAbsIndex(cubeCoreIdx, QLI_V2_S2_START_INDEX, aicNum);
-    uint32_t qliV2BN2EndIndex = GetAttrAbsIndex(cubeCoreIdx, QLI_V2_BN2_END_INDEX, aicNum);
-    uint32_t qliV2MEndIndex = GetAttrAbsIndex(cubeCoreIdx, QLI_V2_M_END_INDEX, aicNum);
-    uint32_t qliV2S2EndIndex = GetAttrAbsIndex(cubeCoreIdx, QLI_V2_S2_END_INDEX, aicNum);
-
-    uint32_t qliV2ZeroCoreEnableIndex = GetAttrAbsIndex(0, QLI_V2_CORE_ENABLE_INDEX, aicNum);
-    if (metadataGm.GetValue(qliV2ZeroCoreEnableIndex) == 0) {
-        isUsedCoreEqZero = true;
-    }
-    if (metadataGm.GetValue(qliV2CoreEnableIndex) == 0) {
-        qliV2SplitInfo.isCoreEnable = false;
-        return;
-    } else {
-        qliV2SplitInfo.isCoreEnable = true;
-    }
-
-    qliV2SplitInfo.bN2Start = metadataGm.GetValue(qliV2BN2StartIndex);
-    qliV2SplitInfo.gS1Start = metadataGm.GetValue(qliV2MStartIndex);
-    qliV2SplitInfo.s2Start = metadataGm.GetValue(qliV2S2StartIndex);
-    qliV2SplitInfo.bN2End = metadataGm.GetValue(qliV2BN2EndIndex);
-    qliV2SplitInfo.gS1End = metadataGm.GetValue(qliV2MEndIndex);
-    qliV2SplitInfo.s2End = metadataGm.GetValue(qliV2S2EndIndex);
-
-    if (qliV2SplitInfo.s2End != 0) {
-        // 此时只需要s2End往前退一格，bN2End和gS1End都不变
-        qliV2SplitInfo.s2End = qliV2SplitInfo.s2End - 1;
-    } else {
-        // qliV2SplitInfo.gS1End != 0 qliV2SplitInfo.s2End == 0 时，gS1End需要往前退一格, bN2End不变
-        if (qliV2SplitInfo.gS1End != 0) {
-            // 此时需要使用bIdx获取实际Actal S2来计算出 s2End
-            qliV2SplitInfo.gS1End = qliV2SplitInfo.gS1End - 1;
-            // 需要获取当前的Actaul S2
-            uint32_t qliV2BIdx = qliV2SplitInfo.bN2End / qliV2KernelConstInfo.kHeadNum;
-            uint32_t qliV2ActS1Size, qliV2ActS2Size, qliV2ActS2SizeOrig;
-            GetS1S2ActualSeqLen(qliV2BIdx, qliV2ActS1Size, qliV2ActS2Size, qliV2ActS2SizeOrig);
-            // s2的切块数量
-            uint32_t qliV2S2BaseNum;
-            if (qliV2KernelConstInfo.attenMaskFlag) {
-                qliV2S2BaseNum = GetS2BaseBlockNumOnMask(qliV2SplitInfo.gS1End, qliV2ActS1Size, qliV2ActS2SizeOrig);
-            } else {
-                qliV2S2BaseNum = CeilDiv(qliV2ActS2Size, qliV2KernelConstInfo.s2BaseSize);
-            }
-            qliV2SplitInfo.s2End = qliV2S2BaseNum - 1;
-        } else {
-            // qliV2SplitInfo.gS1End == 0 qliV2SplitInfo.s2End == 0 时，bN2End需要往前退一格
-            // 此时需要使用bIdx获取实际Actal S1和S2来计算出 gS1End 和 s2End
-            qliV2SplitInfo.bN2End = qliV2SplitInfo.bN2End - 1;
-
-            // 需要获取当前的Actaul S1 S2
-            uint32_t qliV2BIdx = qliV2SplitInfo.bN2End / qliV2KernelConstInfo.kHeadNum;
-            uint32_t qliV2ActS1Size, qliV2ActS2Size, qliV2ActS2SizeOrig;
-            GetS1S2ActualSeqLen(qliV2BIdx, qliV2ActS1Size, qliV2ActS2Size, qliV2ActS2SizeOrig);
-
-            // s1的切块数量
-            uint32_t qliV2S1GBaseNum = CeilDiv(qliV2ActS1Size, qliV2KernelConstInfo.s1BaseSize);
-            qliV2SplitInfo.gS1End = qliV2S1GBaseNum - 1;
-
-            // s2的切块数量
-            uint32_t qliV2S2BaseNum;
-            if (qliV2KernelConstInfo.attenMaskFlag) {
-                qliV2S2BaseNum = GetS2BaseBlockNumOnMask(qliV2SplitInfo.gS1End, qliV2ActS1Size, qliV2ActS2SizeOrig);
-            } else {
-                qliV2S2BaseNum = CeilDiv(qliV2ActS2Size, qliV2KernelConstInfo.s2BaseSize);
-            }
-            qliV2SplitInfo.s2End = qliV2S2BaseNum - 1;
-        }
-    }
-    uint32_t ldFirstWorkSpaceIndex = GetAttrAbsIndex(cubeCoreIdx, QLI_V2_FIRST_QLD_V2_DATA_WORKSPACE_IDX_INDEX, aicNum,
-                                                     false); // LD 第一个workspace的索引
-    qliV2LoadInfo.saveWorkSpaceIdx = metadataGm.GetValue(ldFirstWorkSpaceIndex);
-    if ASCEND_IS_AIV {
-        uint32_t ldCoreEnableIndex = GetAttrAbsIndex(vecCoreIdx, QLD_V2_CORE_ENABLE_INDEX, aicNum, true);
-        qliV2LoadInfo.isLdCoreEnable = metadataGm.GetValue(ldCoreEnableIndex);
-
-        if (!qliV2LoadInfo.isLdCoreEnable) {
-            return;
-        }
-
-        // LD 参数信息
-        uint32_t ldBn2IdxIndex = GetAttrAbsIndex(vecCoreIdx, QLD_V2_BN2_IDX_INDEX, aicNum, true);
-        uint32_t ldMIdxIndex = GetAttrAbsIndex(vecCoreIdx, QLD_V2_M_IDX_INDEX, aicNum, true);
-        uint32_t ldWorkspaceIdxIndex = GetAttrAbsIndex(vecCoreIdx, QLD_V2_WORKSPACE_IDX_INDEX, aicNum, true);
-        uint32_t ldWorkspaceNumINDEX = GetAttrAbsIndex(vecCoreIdx, QLD_V2_WORKSPACE_NUM_INDEX, aicNum, true);
-        uint32_t ldMstartIndex = GetAttrAbsIndex(vecCoreIdx, QLD_V2_M_START_INDEX, aicNum, true);
-        uint32_t ldMNumIndex = GetAttrAbsIndex(vecCoreIdx, QLD_V2_M_NUM_INDEX, aicNum, true);
-
-        qliV2LoadInfo.bn2Idx = metadataGm.GetValue(ldBn2IdxIndex);
-        qliV2LoadInfo.bIdx = qliV2LoadInfo.bn2Idx / qliV2KernelConstInfo.kHeadNum;
-        qliV2LoadInfo.n2Idx = qliV2LoadInfo.bn2Idx % qliV2KernelConstInfo.kHeadNum;
-        qliV2LoadInfo.mIdx = metadataGm.GetValue(ldMIdxIndex);
-        qliV2LoadInfo.workspaceIdx = metadataGm.GetValue(ldWorkspaceIdxIndex);
-        qliV2LoadInfo.workspaceNum = metadataGm.GetValue(ldWorkspaceNumINDEX);
-        qliV2LoadInfo.mStart = metadataGm.GetValue(ldMstartIndex);
-        qliV2LoadInfo.mNum = metadataGm.GetValue(ldMNumIndex);
-        uint64_t actualSeqQPrefixSum = 0;
-        if constexpr (Q_LAYOUT_T == LI_LAYOUT::TND) {
-            actualSeqQPrefixSum = cuSeqlensQGm.GetValue(qliV2LoadInfo.bIdx);
-        } else { // BSND
-            actualSeqQPrefixSum = (qliV2LoadInfo.bIdx <= 0) ?
-                                      0 :
-                                      static_cast<uint64_t>(qliV2LoadInfo.bIdx) * qliV2KernelConstInfo.qSeqSize;
-        }
-        qliV2LoadInfo.indiceOutCoreOffset =
-            actualSeqQPrefixSum * qliV2KernelConstInfo.kHeadNum * qliV2KernelConstInfo.sparseCount +
-            static_cast<uint64_t>(qliV2LoadInfo.n2Idx) * qliV2KernelConstInfo.sparseCount +
-            static_cast<uint64_t>(qliV2LoadInfo.mIdx) * qliV2KernelConstInfo.s1BaseSize *
-                qliV2KernelConstInfo.kHeadNum * qliV2KernelConstInfo.sparseCount; // 搬出Topk的初始偏移地址
-    }
-}
-
-template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::DealActSeqLenIsZero(uint32_t bIdx, uint32_t n2Idx, uint32_t s1Start)
 {
     uint32_t tBase = 0U;
@@ -446,10 +315,10 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::DealActSeqLenIsZero(uint32_t bIdx, 
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
     __gm__ uint8_t* query, __gm__ uint8_t* key, __gm__ uint8_t* weights, __gm__ uint8_t* queryScale,
-    __gm__ uint8_t* keyScale, __gm__ uint8_t* cuSeqlensQ, __gm__ uint8_t* cuSeqlensK, __gm__ uint8_t* sequsedQ,
-    __gm__ uint8_t* qliV2SequsedK, __gm__ uint8_t* qliV2CmpResidualK, __gm__ uint8_t* blockTable,
-    __gm__ uint8_t* outputIdxOffset, __gm__ uint8_t* metadata, __gm__ uint8_t* sparseIndices,
-    __gm__ uint8_t* sparseValues, __gm__ uint8_t* workspace, const QLIV2TilingData* __restrict tiling, TPipe* tPipe)
+    __gm__ uint8_t* keyScale, __gm__ uint8_t* cuSeqlensQ, __gm__ uint8_t* sequsedQ, __gm__ uint8_t* qliV2SequsedK,
+    __gm__ uint8_t* qliV2CmpResidualK, __gm__ uint8_t* blockTable, __gm__ uint8_t* sparseIndices,
+    __gm__ uint8_t* workspace, const QLIV2TilingData* __restrict tiling, TPipe* tPipe,
+    const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained)
 {
     if ASCEND_IS_AIV {
         qliV2BlockIndex = GetBlockIdx(); // vec:0-47
@@ -460,45 +329,27 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
     }
 
     InitTilingData(tiling);
-    InitActualSeqLen(cuSeqlensQ, cuSeqlensK, sequsedQ, qliV2SequsedK, qliV2CmpResidualK);
-
-    // 获取分核信息
-    metadataGm.SetGlobalBuffer((__gm__ uint32_t*)metadata);
-    SplitCoreByAICPU(qliV2AiCoreIndex, qliV2BlockIndex, metadataGm);
-
+    InitActualSeqLen(cuSeqlensQ, nullptr, sequsedQ, qliV2SequsedK, qliV2CmpResidualK);
+    plan = &schedule;
+    plan->CopyTo(qliV2SplitInfo, qliV2LoadInfo);
     pipe = tPipe;
 
-    uint64_t offset = 0;
-    uint32_t topkCountAlign16_ =
-        QLIV2Common::Align(qliV2KernelConstInfo.sparseCount, (uint64_t)16); // topkCount对齐到16
-    // vec 把整个s2的score存储在GM，大小为s1BaseSize * 16K * 4
-    GlobalTensor<SCORE_T> scoreGm; // 存放vec核写出的score
-    uint64_t singleCoreScoreSize =
-        qliV2KernelConstInfo.s1BaseSize *
-        QLIV2Common::Align((uint64_t)qliV2KernelConstInfo.kSeqSize, (uint64_t)qliV2KernelConstInfo.s2BaseSize) *
-        sizeof(SCORE_T);
-    scoreGm.SetGlobalBuffer((__gm__ SCORE_T*)(workspace + qliV2AiCoreIndex * singleCoreScoreSize));
-    offset += GetBlockNum() * singleCoreScoreSize;
-    // vec 存储需要LD的s1对应的s2的score与index，
-    // 大小为s1BaseSize * sparseCount * 2，一个核内最多有两个s1BaseSize需要LD
-    GlobalTensor<SCORE_T> ldScoreGm; // 存放进行LD的s2 score
-    ldScoreGm.SetGlobalBuffer((__gm__ SCORE_T*)(workspace + offset));
-    offset += static_cast<uint64_t>(GetBlockNum()) * qliV2KernelConstInfo.s1BaseSize * topkCountAlign16_ * 2 *
-              sizeof(SCORE_T);
-    GlobalTensor<int32_t> ldIndexGm; // 存放进行LD的s2 Index
-    ldIndexGm.SetGlobalBuffer((__gm__ int32_t*)(workspace + offset));
-    offset += static_cast<uint64_t>(GetBlockNum()) * qliV2KernelConstInfo.s1BaseSize * topkCountAlign16_ * 2 *
-              sizeof(int32_t);
+    scores.SetGlobalBuffer(reinterpret_cast<__gm__ SCORE_T*>(workspace));
+    const bool striped = plan->tier == avsg_v2::Tier::ScoreStripe;
+    const uint32_t stride = striped ? plan->stripe.scoreStride : plan->workspace.scoreStride;
+    // ProcessVec1 addresses S2 by its absolute key index even on a partial producer.
+    const uint64_t producerBase = striped ? plan->stripe.scoreOffset - plan->stripe.firstKey :
+        uint64_t(qliV2AiCoreIndex) * plan->workspace.s1BaseSize * stride;
+    auto* ldScores = reinterpret_cast<__gm__ SCORE_T*>(workspace) + plan->workspace.scoreElements;
+    GlobalTensor<SCORE_T> ldScoreGm;
+    ldScoreGm.SetGlobalBuffer(ldScores);
+    GlobalTensor<int32_t> ldIndexGm;
+    ldIndexGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(ldScores + plan->workspace.ldElements));
 
     if ASCEND_IS_AIV {
-        indiceOutGm.SetGlobalBuffer((__gm__ int32_t*)sparseIndices);
-        weightsGm.SetGlobalBuffer((__gm__ WEIGHT_T*)weights);
-        blockTableGm.SetGlobalBuffer((__gm__ int32_t*)blockTable);
-        valueOutGm.SetGlobalBuffer((__gm__ bfloat16_t*)sparseValues);
-        if (outputIdxOffset != nullptr) {
-            isOutputIdxOffsetValid = true;
-            outputIdxOffsetGm.SetGlobalBuffer((__gm__ int32_t*)outputIdxOffset);
-        }
+        indiceOutGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(sparseIndices));
+        weightsGm.SetGlobalBuffer(reinterpret_cast<__gm__ WEIGHT_T*>(weights));
+        blockTableGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(blockTable));
         if constexpr (IS_MX || IS_HIFLOAT4) {
             qliV2VectorService.InitVecInputTensor(weightsGm, indiceOutGm, blockTableGm, valueOutGm, outputIdxOffsetGm);
         } else {
@@ -506,10 +357,14 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
             GlobalTensor<SCALE_T> kScaleGmForVec;
             qScaleGmForVec.SetGlobalBuffer((__gm__ SCALE_T*)queryScale);
             kScaleGmForVec.SetGlobalBuffer((__gm__ SCALE_T*)keyScale);
+#if defined(AVSG_TEST_CACHE_HINT) && (AVSG_TEST_CACHE_HINT & 2)
+            kScaleGmForVec.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+#endif
             qliV2VectorService.InitVecInputTensor(weightsGm, indiceOutGm, blockTableGm, valueOutGm, outputIdxOffsetGm,
                                                   qScaleGmForVec, kScaleGmForVec);
         }
-        qliV2VectorService.InitVecWorkspaceTensor(scoreGm, ldScoreGm, ldIndexGm);
+        qliV2VectorService.InitVecWorkspaceTensor(scores[producerBase], ldScoreGm, ldIndexGm);
+        qliV2VectorService.SetHandoff(retained, stride);
         qliV2VectorService.InitParams(qliV2KernelConstInfo, qliV2LoadInfo, tiling);
     } else {
         matmulService.InitParams(qliV2KernelConstInfo);
@@ -518,6 +373,9 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
             blockTableGm.SetGlobalBuffer((__gm__ int32_t*)blockTable);
         }
         keyGm.SetGlobalBuffer((__gm__ K_T*)key);
+#if defined(AVSG_TEST_CACHE_HINT) && (AVSG_TEST_CACHE_HINT & 1)
+        keyGm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+#endif
         if constexpr (IS_MX || IS_HIFLOAT4) {
             mxQueryScaleGmBf16.SetGlobalBuffer((__gm__ bfloat16_t*)queryScale);
             mxKeyScaleGmBf16.SetGlobalBuffer((__gm__ bfloat16_t*)keyScale);
@@ -659,46 +517,8 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::CalcRunInfo(uint32_t loop, uint32_t
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::Process()
 {
-    if (isUsedCoreEqZero) {
-        // 没有计算任务，直接清理输出
-        ProcessInvalid();
-        return;
-    }
-
     ProcessMain();
-
     ProcessDecode();
-}
-
-template <typename QLIV2T>
-__aicore__ inline void QLIV2Preload<QLIV2T>::ProcessInvalid()
-{
-    if ASCEND_IS_AIV {
-        uint32_t aivCoreNum = GetBlockNum() * CVRATIO; // A5:CVRATIO=2(1:2), A6:CVRATIO=1(1:1)
-        uint64_t totalOutputSize = static_cast<uint64_t>(qliV2KernelConstInfo.batchSize) *
-                                   qliV2KernelConstInfo.qSeqSize * qliV2KernelConstInfo.kHeadNum *
-                                   qliV2KernelConstInfo.sparseCount;
-        uint64_t singleCoreSize =
-            QLIV2Common::Align((totalOutputSize + aivCoreNum - 1) / aivCoreNum, GM_ALIGN_BYTES / sizeof(OUT_T));
-        uint64_t baseSize = qliV2BlockIndex * singleCoreSize;
-        if (baseSize < totalOutputSize) {
-            uint64_t dealSize =
-                (baseSize + singleCoreSize <= totalOutputSize) ? singleCoreSize : totalOutputSize - baseSize;
-            GlobalTensor<OUT_T> output = indiceOutGm[baseSize];
-            AscendC::InitGlobalMemory(output, dealSize, qliV2KernelConstInfo.INVALID_IDX);
-            if (qliV2KernelConstInfo.returnValue) {
-                event_t eventIDMTE3ToV = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V));
-                SetFlag<HardEvent::MTE3_V>(eventIDMTE3ToV);
-                WaitFlag<HardEvent::MTE3_V>(eventIDMTE3ToV);
-
-                GlobalTensor<uint16_t> valueOutGmTmp;
-                valueOutGmTmp.SetGlobalBuffer((__gm__ uint16_t*)valueOutGm.GetPhyAddr());
-                GlobalTensor<uint16_t> valueOut = valueOutGmTmp[baseSize];
-
-                AscendC::InitGlobalMemory(valueOut, dealSize, qliV2KernelConstInfo.NEG_INF_BFLOAT);
-            }
-        }
-    }
 }
 
 template <typename QLIV2T>
@@ -716,7 +536,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessMain()
         matmulService.AllocEventID();
     }
 
-    QLIV2Common::RunInfo qliV2KernelRunInfo;
+    QLIV2Common::RunInfo qliV2KernelRunInfo{};
     uint32_t gloop = 0;
     uint32_t qScaleLoop = 0;
     for (uint32_t bN2LoopIdx = qliV2SplitInfo.bN2Start; bN2LoopIdx <= qliV2SplitInfo.bN2End; bN2LoopIdx++) {
@@ -776,7 +596,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessBaseBlock(uint32_t loop, uin
             qliV2VectorService.DoTndPadding(qliV2KernelRunInfo);
         }
         qliV2VectorService.ProcessVec1(qliV2KernelRunInfo);
-        if (qliV2KernelRunInfo.isLastS2InnerLoop) { // 本核s2last
+        if (plan->tier == avsg_v2::Tier::LongDecode && qliV2KernelRunInfo.isLastS2InnerLoop) {
             qliV2VectorService.ProcessTopK(qliV2KernelRunInfo);
         }
     }
@@ -786,10 +606,25 @@ template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessDecode()
 {
     if ASCEND_IS_AIV {
-        qliV2VectorService.InitLDBuffers(pipe, qliV2LoadInfo);
-        ICachePreLoad(LD_PREFETCH_LEN);
+        // FreeEventID drains the last MTE3 score/candidate writes on each active
+        // producer. Every Vector lane enters this barrier, including idle producers.
         SyncAll();
-        if (qliV2LoadInfo.isLdCoreEnable) {
+        if (!plan->reduction.enabled) {
+            return;
+        }
+        if (plan->tier == avsg_v2::Tier::ScoreStripe) {
+            // The reducer can own a different request than its Cube's score stripe.
+            const auto& reduce = plan->reduction;
+            QLIV2Common::RunInfo info{};
+            GetS1S2ActualSeqLen(reduce.batch, info.actS1Size, info.actS2Size, info.actS2SizeOrig);
+            info.indiceOutOffset = uint64_t(cuSeqlensQGm.GetValue(reduce.batch)) * qliV2KernelConstInfo.sparseCount;
+            qliV2VectorService.SetScoreRows(scores[reduce.scoreBase], reduce.scoreStride);
+            qliV2VectorService.AllocEventID();
+            qliV2VectorService.ProcessTopK(info, &reduce);
+            qliV2VectorService.FreeEventID();
+        } else {
+            qliV2VectorService.InitLDBuffers(pipe, qliV2LoadInfo);
+            ICachePreLoad(LD_PREFETCH_LEN);
             qliV2VectorService.ProcessLD();
         }
     }

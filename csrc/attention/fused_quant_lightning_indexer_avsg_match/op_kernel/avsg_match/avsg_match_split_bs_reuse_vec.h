@@ -80,18 +80,10 @@ public:
 
     __aicore__ inline void Init(
         GM_ADDR selection_kv_block_table, GM_ADDR selection_kv_block_status, GM_ADDR selection_kv_block_status_out,
-        GM_ADDR selection_topk_indices,
+        GM_ADDR selection_topk_indices, GM_ADDR output_slots,
         GM_ADDR full_kv_block_table, GM_ADDR full_kv_actual_seq, GM_ADDR full_q_actual_seq,
-        GM_ADDR selection_kv_actual_seq, GM_ADDR stage_two_copy_mapping, GM_ADDR stage_two_copy_count, uint32_t worker)
+        GM_ADDR selection_kv_actual_seq, GM_ADDR stage_two_copy_mapping, GM_ADDR stage_two_copy_count)
     {
-
-        blkIdx_ = worker;
-        if (blkIdx_ >= tiling_->stageOneUsedCoreNum) {
-            return;
-        }
-
-        // stage1
-        stageOneLoopNum_ = (blkIdx_ == tiling_->stageOneUsedCoreNum - 1) ? tiling_->stageOneTailCoreBsLoopNum : tiling_->stageOneMainCoreBsLoopNum;
 
         // Apply Local Buff
         selTopKIdxUb_ = CeilAlign(
@@ -101,7 +93,7 @@ public:
             pipe_->InitBuffer(selTopKIdxQue_, 1, selTopKIdxUb_);
         }
 
-        selKvActSeqUb_ = CeilAlign(static_cast<int64_t>(stageOneLoopNum_ * sizeof(int32_t)), static_cast<int64_t>(UB_BLOCK_ALIGN_BYTES));
+        selKvActSeqUb_ = UB_BLOCK_ALIGN_BYTES;
         // One batch of status: [statesize, 2] int32 words.
         selBlockStatUb_ = CeilAlign(
             static_cast<int64_t>(tiling_->statesize * sizeof(uint64_t)),
@@ -123,19 +115,20 @@ public:
         // For GM_Address
         // [batchsize, statesize * 2], initialized to -1 for an empty cache.
         selKvBlockStatusGm_.SetGlobalBuffer(
-            (__gm__ int32_t*)selection_kv_block_status + blkIdx_ * tiling_->stageOneMainCoreBsLoopNum * tiling_->statesize * HASH_ENTRY_FIELDS);
+            (__gm__ int32_t*)selection_kv_block_status);
         selKvBlockStatusOutGm_.SetGlobalBuffer(
-            (__gm__ int32_t*)selection_kv_block_status_out + blkIdx_ * tiling_->stageOneMainCoreBsLoopNum * tiling_->statesize * HASH_ENTRY_FIELDS);
+            (__gm__ int32_t*)selection_kv_block_status_out);
         // [batchsize, seq, headnum, topk] token粒度=groupid * selection_topk_block_size
         selTopKIndicesGm_.SetGlobalBuffer((__gm__ int32_t*)selection_topk_indices);
+        outputSlotsGm_.SetGlobalBuffer((__gm__ int32_t*)output_slots);
 
         // [batchsize] 每个batch实际的seq长度
-        fullKvActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)full_kv_actual_seq + blkIdx_ * tiling_->stageOneMainCoreBsLoopNum);
-        // cu_seqlens_q[B+1] or the legacy cumulative ends[B] with an implicit leading zero.
-        fullQActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)full_q_actual_seq, tiling_->batchsize + tiling_->hasQueryStart);
+        fullKvActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)full_kv_actual_seq);
+        // TND prefix starts at zero and includes the last exclusive row.
+        fullQActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)full_q_actual_seq, tiling_->batchsize + 1);
 
         // [batchsize] Reused token counts accumulated across queries.
-        selKvActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)selection_kv_actual_seq + blkIdx_ * tiling_->stageOneMainCoreBsLoopNum);
+        selKvActualSeqGm_.SetGlobalBuffer((__gm__ int32_t*)selection_kv_actual_seq);
         // [query_token, head, aligned_topk, 2], each valid entry is {src_token, dst_token}.
         stageOneCopyMappingGM_.SetGlobalBuffer((__gm__ int32_t*)stage_two_copy_mapping);
         // [query_token, head], only the active prefix selected by full_q_actual_seq is consumed.
@@ -145,13 +138,9 @@ public:
         fullKvBlockTableGm_.SetGlobalBuffer((__gm__ int32_t*)full_kv_block_table);
     }
 
-    __aicore__ inline void Process()
+    __aicore__ inline void Process(uint32_t request)
     {
-        if (blkIdx_ >= tiling_->stageOneUsedCoreNum) {
-            return;
-        }
-
-        StageOne();
+        StageOne(request);
     }
 
 private:
@@ -236,14 +225,6 @@ private:
             fingerprint.template ReinterpretCast<uint16_t>(),
             nums * sizeof(int32_t) / sizeof(uint16_t));
         AscendC::PipeBarrier<PIPE_V>();
-    }
-
-    __aicore__ inline int64_t GetQueryBoundary(int64_t index)
-    {
-        if (tiling_->hasQueryStart) {
-            return fullQActualSeqGm_.GetValue(index);
-        }
-        return index == 0 ? 0 : fullQActualSeqGm_.GetValue(index - 1);
     }
 
     __aicore__ inline LocalTensor<int32_t> AcquireTopKIndices(int64_t globalOffset)
@@ -629,116 +610,92 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
-    __aicore__ inline void StageOne(){
+    __aicore__ inline void StageOne(uint32_t request)
+    {
+        auto hitCount = workBuf_.Get<int32_t>();
+        TempBufferCursor cursor(hitCount[selKvActSeqUb_ / sizeof(int32_t)], tmpbuffUb_);
+        const int64_t tOffset = fullQActualSeqGm_.GetValue(request);
+        const int64_t curFullQSeqLen = fullQActualSeqGm_.GetValue(request + 1) - tOffset;
+        const int64_t curFullKvSeqLen = fullKvActualSeqGm_.GetValue(request);
+        const int64_t curFullKvSeqModify = curFullKvSeqLen - curFullQSeqLen;
+        auto mismatchNumLocal = cursor.Alloc<int32_t>(curFullQSeqLen);
 
-        LocalTensor<int32_t> selKvActSeqLocal = workBuf_.Get<int32_t>();
-        freeBufLocal_ = selKvActSeqLocal[selKvActSeqUb_ / sizeof(int32_t)];
-        TempBufferCursor rootCursor(freeBufLocal_, tmpbuffUb_); // Per-core scratch cursor.
+        LocalTensor<int32_t> statusLocal = cursor.Alloc<int32_t>(selBlockStatUb_ / sizeof(int32_t));
+        CopyInBlockStatus(request, statusLocal);
+        SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
 
-        // 在 batch 循环前，一次性将当前核负责的元素范围
-        int32_t firstBatchId = blkIdx_ * tiling_->stageOneMainCoreBsLoopNum;
-        int32_t lastBatchId = firstBatchId + stageOneLoopNum_ - 1;
-        int64_t gmStart = GetQueryBoundary(firstBatchId) * tiling_->headnum;
-        int64_t gmEnd = GetQueryBoundary(lastBatchId + 1) * tiling_->headnum;
-        LocalTensor<int32_t> mismatchNumLocal = rootCursor.Alloc<int32_t>(gmEnd - gmStart);
-        // Limit initialization to the counter slices exported at the end of this worker.
-        // Status, page tables, and per-row temporaries are populated by their producers.
-        AscendC::Duplicate(selKvActSeqLocal, 0, stageOneLoopNum_);
-        AscendC::Duplicate(mismatchNumLocal, 0, gmEnd - gmStart);
-        PipeBarrier<PIPE_ALL>();
+        DecrementRecordCounters(statusLocal, tiling_->statesize);
 
-        int64_t curFullKvSeqLen = 0;
-        int64_t curFullQSeqLen = 0;
-
-        for (int64_t loopIdx = 0; loopIdx < stageOneLoopNum_; loopIdx++) {
-
-            curFullKvSeqLen = fullKvActualSeqGm_.GetValue(loopIdx);
-
-            int32_t globalBatchId = (blkIdx_ * tiling_->stageOneMainCoreBsLoopNum + loopIdx);
-
-            int64_t tOffset = GetQueryBoundary(globalBatchId);
-            curFullQSeqLen = GetQueryBoundary(globalBatchId + 1) - tOffset;
-            int64_t curFullKvSeqModify = curFullKvSeqLen - curFullQSeqLen;
-
-            TempBufferCursor cursor = rootCursor.Fork(); // 每个batch重新创建cursor
-
-            LocalTensor<int32_t> statusLocal = cursor.Alloc<int32_t>(selBlockStatUb_ / sizeof(int32_t));
-            CopyInBlockStatus(loopIdx, statusLocal);
-            SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-
-            DecrementRecordCounters(statusLocal, tiling_->statesize);
-
-            // Reserve later rows first. Row zero reserves its own hits while looking
-            // up output slots, before any eviction. Reservation changes only lifetimes.
-            if (curFullQSeqLen > 1) {
-                RefreshMatchStatus(statusLocal, cursor.Fork(), tOffset + 1, curFullQSeqLen - 1);
-            }
-
-            // block table 按 batch 索引，对本 batch 所有 seq/head 相同，循环外加载一次即可
-            LocalTensor<int32_t> localFullBlkTable, localSelBlkTable;
-            LoadBlockTables(cursor, globalBatchId, localFullBlkTable, localSelBlkTable);
-
-            uint32_t unusedSlotUpperBound = static_cast<uint32_t>(tiling_->statesize);
-            uint64_t reusedNum = 0;
-            for (int64_t seqIdx = 0; seqIdx < curFullQSeqLen; seqIdx++) {
-                for (int64_t headIdx = 0; headIdx < tiling_->headnum; headIdx++) {
-                    TempBufferCursor seqCursor = cursor.Fork();
-
-                    int32_t globalIndex = (tOffset + seqIdx) * tiling_->headnum + headIdx;
-                    LocalTensor<int32_t> selTopKIdLocal = AcquireTopKIndices(globalIndex);
-
-                    uint64_t mismatchNum = 0;
-                    LocalTensor<uint8_t> mismatchMask = seqCursor.Alloc<uint8_t>(tiling_->topk);
-                    ProcessMissMaskAndUpdateMatchTopkId(mismatchMask, selTopKIdLocal, statusLocal, seqCursor.Fork(), mismatchNum, reusedNum, tiling_->topk, seqIdx == 0);
-
-                    if (mismatchNum > 0) {
-                        // The scan may emit every slot. Only its first K entries stay
-                        // live while subsequent miss processing reuses the rest of scratch.
-                        auto victimCursor = seqCursor.Fork();
-                        LocalTensor<int32_t> emptyIdxLocal = seqCursor.Alloc<int32_t>(tiling_->topk);
-                        if (curFullKvSeqLen > poolSize_){
-                            auto candidates = victimCursor.Alloc<int32_t>(tiling_->statesize);
-                            CalEmptyIdx(candidates, statusLocal, static_cast<uint32_t>(mismatchNum), unusedSlotUpperBound);
-                        }
-                        else{
-                            GatherByBitMask(emptyIdxLocal, mismatchMask, selTopKIdLocal, mismatchNum, tiling_->topk);
-                        }
-
-                        ProcessMisMatchTopkId(mismatchMask, selTopKIdLocal, statusLocal, emptyIdxLocal, localFullBlkTable, localSelBlkTable, seqCursor.Fork(), globalIndex, mismatchNum, tiling_->topk);
-                    } else {
-                        // Miss handling already writes a full row padded with -1.
-                        WriteEmptyCopyMapping(seqCursor.Fork(), globalIndex);
-                    }
-                    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
-                    mismatchNumLocal.SetValue(globalIndex - gmStart, static_cast<int32_t>(mismatchNum));
-                    SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
-                    CopyOutTopKIndices(globalIndex, selTopKIdLocal);
-                    SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
-                    ReleaseTopKIndices(selTopKIdLocal);
-                }
-            }
-            selKvActSeqLocal.SetValue(loopIdx, reusedNum);
-            // A single-query call can follow a rollback. Even then a live input
-            // slot can hold a token at or beyond the current key length.
-            ClearMtpTokens(statusLocal, curFullKvSeqModify + 1, tiling_->statesize);
-            SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-            CopyOutState(loopIdx, statusLocal);
-            SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        // Reserve later rows first. Row zero reserves its own hits while looking
+        // up output slots, before any eviction. Reservation changes only lifetimes.
+        if (curFullQSeqLen > 1) {
+            RefreshMatchStatus(statusLocal, cursor.Fork(), tOffset + 1, curFullQSeqLen - 1);
         }
-        CopyOutMismatchNum(gmStart, mismatchNumLocal, (gmEnd - gmStart) * sizeof(int32_t));
-        CopyOutSelKvActSeq(selKvActSeqLocal);
+
+        // block table 按 batch 索引，对本 batch 所有 seq/head 相同，循环外加载一次即可
+        LocalTensor<int32_t> localFullBlkTable, localSelBlkTable;
+        LoadBlockTables(cursor, request, localFullBlkTable, localSelBlkTable);
+
+        uint32_t unusedSlotUpperBound = static_cast<uint32_t>(tiling_->statesize);
+        uint64_t reusedNum = 0;
+        for (int64_t seqIdx = 0; seqIdx < curFullQSeqLen; seqIdx++) {
+            for (int64_t headIdx = 0; headIdx < tiling_->headnum; headIdx++) {
+                TempBufferCursor seqCursor = cursor.Fork();
+
+                int32_t globalIndex = (tOffset + seqIdx) * tiling_->headnum + headIdx;
+                LocalTensor<int32_t> selTopKIdLocal = AcquireTopKIndices(globalIndex);
+
+                uint64_t mismatchNum = 0;
+                LocalTensor<uint8_t> mismatchMask = seqCursor.Alloc<uint8_t>(tiling_->topk);
+                ProcessMissMaskAndUpdateMatchTopkId(mismatchMask, selTopKIdLocal, statusLocal, seqCursor.Fork(), mismatchNum, reusedNum, tiling_->topk, seqIdx == 0);
+
+                if (mismatchNum > 0) {
+                    // The scan may emit every slot. Only its first K entries stay
+                    // live while subsequent miss processing reuses the rest of scratch.
+                    auto victimCursor = seqCursor.Fork();
+                    LocalTensor<int32_t> emptyIdxLocal = seqCursor.Alloc<int32_t>(tiling_->topk);
+                    if (curFullKvSeqLen > poolSize_){
+                        auto candidates = victimCursor.Alloc<int32_t>(tiling_->statesize);
+                        CalEmptyIdx(candidates, statusLocal, static_cast<uint32_t>(mismatchNum), unusedSlotUpperBound);
+                    }
+                    else{
+                        GatherByBitMask(emptyIdxLocal, mismatchMask, selTopKIdLocal, mismatchNum, tiling_->topk);
+                    }
+
+                    ProcessMisMatchTopkId(mismatchMask, selTopKIdLocal, statusLocal, emptyIdxLocal, localFullBlkTable, localSelBlkTable, seqCursor.Fork(), globalIndex, mismatchNum, tiling_->topk);
+                } else {
+                    // Miss handling already writes a full row padded with -1.
+                    WriteEmptyCopyMapping(seqCursor.Fork(), globalIndex);
+                }
+                SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+                mismatchNumLocal.SetValue(seqIdx, static_cast<int32_t>(mismatchNum));
+                SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                CopyOutTopKIndices(globalIndex, selTopKIdLocal);
+                SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+                ReleaseTopKIndices(selTopKIdLocal);
+            }
+        }
+        hitCount.SetValue(0, reusedNum);
+        // A single-query call can follow a rollback. Even then a live input
+        // slot can hold a token at or beyond the current key length.
+        ClearMtpTokens(statusLocal, curFullKvSeqModify + 1, tiling_->statesize);
+        SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+        CopyOutState(request, statusLocal);
+        SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+        CopyOutMismatchNum(tOffset, mismatchNumLocal, curFullQSeqLen * sizeof(int32_t));
+        DataCopyExtParams hitCopy{1, sizeof(int32_t), 0, 0, 0};
+        DataCopyPad(selKvActualSeqGm_[request], hitCount, hitCopy);
+        // Another request on this AIV may immediately reuse the same scratch.
+        SetWaitFlag<HardEvent::MTE3_MTE2>(HardEvent::MTE3_MTE2);
+        SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+        SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
     }
 
     __aicore__ inline void CopyOutState(int64_t loopIdx, LocalTensor<int32_t>& writeOutBlockStatLocal){
         DataCopyExtParams dataCopyParBlkStat{
         static_cast<uint16_t>(1), static_cast<uint32_t>(selBlockStatUb_), 0, 0, 0};
         DataCopyPad(selKvBlockStatusOutGm_[loopIdx * selBlockStatUb_ / sizeof(int32_t)], writeOutBlockStatLocal, dataCopyParBlkStat);
-    }
-
-    __aicore__ inline void CopyOutSelKvActSeq(LocalTensor<int32_t>& selKvActSeqLocal){
-        DataCopyExtParams dataCopyParSeqLen{
-            static_cast<uint16_t>(1), static_cast<uint32_t>(stageOneLoopNum_ * sizeof(int32_t)), 0, 0, 0};
-        DataCopyPad(selKvActualSeqGm_, selKvActSeqLocal, dataCopyParSeqLen);
     }
 
     __aicore__ inline void CopyOutMismatchNum(int64_t gmStart, LocalTensor<int32_t>& mismatchNumUb, int64_t ubBytes){
@@ -768,7 +725,7 @@ private:
         int64_t gmOffset = globalOffset * tiling_->topk;
         DataCopyExtParams dataCopyTopkIdx{
             static_cast<uint16_t>(1), static_cast<uint32_t>(tiling_->topk * sizeof(int32_t)), 0, 0, 0};
-        DataCopyPad(selTopKIndicesGm_[gmOffset], selTopKIdLocal, dataCopyTopkIdx);
+        DataCopyPad(outputSlotsGm_[gmOffset], selTopKIdLocal, dataCopyTopkIdx);
 
     }
 
@@ -778,10 +735,6 @@ private:
     avsg_fusion::LocalTopkRow* localRow_;
 
     // Stage One
-    int32_t stageOneLoopNum_ = 0;
-
-    int32_t blkIdx_ = -1;
-
     int32_t selTopKIdxUb_ = 0;
     int32_t selBlockStatUb_ = 0;
     int32_t selKvActSeqUb_ = 0;
@@ -805,6 +758,7 @@ private:
     GlobalTensor<int32_t> selKvBlockStatusGm_;
     GlobalTensor<int32_t> selKvBlockStatusOutGm_;
     GlobalTensor<int32_t> selTopKIndicesGm_;
+    GlobalTensor<int32_t> outputSlotsGm_;
     GlobalTensor<int32_t> fullKvBlockTableGm_;
     GlobalTensor<int32_t> fullKvActualSeqGm_;
     GlobalTensor<int32_t> fullQActualSeqGm_;
@@ -812,8 +766,6 @@ private:
 
     GlobalTensor<int32_t> stageOneCopyMappingGM_;
     GlobalTensor<int32_t> mismatchNumArrayGm_;
-
-    LocalTensor<int32_t> freeBufLocal_;
 
     TQue<QuePosition::VECIN, 1> selTopKIdxQue_;
     TBuf<QuePosition::VECCALC> workBuf_;

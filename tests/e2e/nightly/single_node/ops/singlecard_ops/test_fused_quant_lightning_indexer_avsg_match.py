@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Check fused FP8 LI + AVSG against official LI and a CPU replay of its physical copy plan.
+"""Check fused FP8 LI V2 against the official CANN indexer and replay AVSG on non-identity page tables.
 
 Running this module directly on an idle 950 records eager NPU event timings for all six hot-cache cases.
 """
@@ -11,7 +11,6 @@ from importlib import import_module
 
 import pytest
 import torch
-import torch_npu
 
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import bootstrap_custom_op_env
@@ -56,7 +55,7 @@ class Case:
         )
         self.full_table = self.full_pages.npu()
         self.hot_table = self.hot_pages.npu()
-        self.q_ends = torch.arange(lanes, batch * lanes + 1, lanes, dtype=torch.int32).npu()
+        self.q_prefix = torch.arange(0, batch * lanes + 1, lanes, dtype=torch.int32).npu()
         self.key_lengths = [length] * batch if key_lengths is None else key_lengths
         self.k_lens = torch.tensor(self.key_lengths, dtype=torch.int32, device="npu")
         self.status = torch.full((batch, 2 * capacity), -1, dtype=torch.int32, device="npu")
@@ -71,7 +70,7 @@ class Case:
         self.key_scale = key_scale.npu()
         shape = (batch * lanes, HEADS)
         self.query_scale = (0.9 + 0.2 * torch.rand(shape, generator=generator)).npu()
-        self.weights = (0.5 + torch.rand(shape, generator=generator)).bfloat16().npu()
+        self.weights = (0.5 + torch.rand(shape, generator=generator)).npu()
         self.queries = [
             torch.randn((*shape, DIM), generator=generator).to(torch.float8_e4m3fn).npu() for _ in range(steps)
         ]
@@ -83,7 +82,7 @@ class Case:
             self.weights,
             self.query_scale,
             self.key_scale,
-            self.q_ends if query_lengths is None else query_lengths,
+            self.q_prefix if query_lengths is None else query_lengths,
             self.k_lens,
             self.full_table,
             self.hot_table,
@@ -91,30 +90,60 @@ class Case:
         )
 
     def reference(self, query):
-        indices = torch_npu.npu_quant_lightning_indexer(
-            query=query,
-            key=self.key,
-            weights=self.weights,
-            query_dequant_scale=self.query_scale,
-            key_dequant_scale=self.key_scale,
-            actual_seq_lengths_query=self.q_ends,
-            actual_seq_lengths_key=self.k_lens,
-            block_table=self.full_table,
-            query_quant_mode=0,
-            key_quant_mode=0,
-            layout_query="TND",
-            layout_key="PA_BSND",
-            sparse_count=TOPK,
-            sparse_mode=3,
+        # The gold operator is the upstream aclnnQuantLightningIndexerV2 used by the benchmark.
+        # Rebuild its reference-only metadata here because rollback tests change the key lengths.
+        import_module("cann_ops_transformer")
+        ops = torch.ops.cann_ops_transformer
+        common = dict(
+            cu_seqlens_q=self.q_prefix,
+            seqused_k=self.k_lens,
+            max_seqlen_q=self.lanes,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
         )
-        if isinstance(indices, (tuple, list)):
-            indices = indices[0]
-        return indices.cpu().long().reshape(self.batch, self.lanes, TOPK)
+        metadata = ops.quant_lightning_indexer_metadata(
+            HEADS, 1, DIM, TOPK, 1, batch_size=self.batch, max_seqlen_k=max(self.key_lengths), **common
+        )
+        indices, _ = ops.quant_lightning_indexer(
+            query,
+            self.key,
+            self.weights,
+            self.query_scale,
+            self.key_scale,
+            TOPK,
+            1,
+            block_table=self.full_table,
+            metadata=metadata,
+            return_value=0,
+            **common,
+        )
+        return indices
 
 
-def check_step(case, query, memory):
-    expected = case.reference(query)
+def check_step(case, query, memory, match_state=None):
+    ids = case.reference(query)
+    expected = ids.cpu().long().reshape(case.batch, case.lanes, TOPK)
     slots, hits, plan, counts = (output.cpu() for output in case.run(query))
+    if match_state is not None:
+        # Original AVSG overwrites IDs with slots and only defines the valid prefix of each copy plan.
+        gold_hits, gold_plan, gold_counts = torch.ops.custom.npu_avsg_match(
+            case.hot_table,
+            match_state,
+            ids,
+            case.full_table,
+            case.k_lens,
+            case.q_prefix[1:],
+            selection_topk_block_size=1,
+            kv_block_size=PAGE,
+        )
+        torch.testing.assert_close(slots, ids.cpu())
+        torch.testing.assert_close(hits, gold_hits.cpu())
+        torch.testing.assert_close(counts, gold_counts.cpu())
+        valid_pairs = torch.arange(TOPK) < counts.unsqueeze(-1)
+        torch.testing.assert_close(plan[valid_pairs], gold_plan.cpu()[valid_pairs])
+        torch.testing.assert_close(case.status.cpu(), match_state.cpu())
     rows = case.batch * case.lanes
     assert slots.shape == (rows, 1, TOPK) and hits.shape == (case.batch,)
     assert plan.shape == (rows, 1, TOPK, 2) and counts.shape == (rows, 1)
@@ -154,12 +183,14 @@ def check_step(case, query, memory):
 
 @pytest.mark.parametrize(("batch", "lanes", "capacity"), CASES)
 def test_persistent_match(batch, lanes, capacity):
-    case = Case(batch, lanes, capacity, length=16 * 1024, steps=2)
+    if not hasattr(torch.ops.custom, "npu_avsg_match"):
+        import_module("custom_ops")
+    case = Case(batch, lanes, capacity, length=64 * 1024, steps=3)
+    match_state = case.status.clone()
     memory = torch.full((batch * capacity,), -1, dtype=torch.long)
-    check_step(case, case.queries[0], memory)
-    hits = check_step(case, case.queries[0], memory)
+    for step in (0, 0, 1, 2, 0):
+        hits = check_step(case, case.queries[step], memory, match_state)
     assert (hits > 0).all()
-    check_step(case, case.queries[1], memory)
 
 
 @pytest.mark.parametrize("capacity", [4096, 8192])
@@ -186,27 +217,36 @@ def test_single_query_rollback_clears_resident_tail(capacity):
 
 
 @pytest.mark.parametrize(("batch", "lanes", "capacity"), [(1, 1, 4096), (8, 4, 8192)])
-def test_query_prefix_replays_legacy_outputs_and_state(batch, lanes, capacity):
-    case = Case(batch, lanes, capacity, length=8192, steps=2)
-    prefix = torch.cat([case.q_ends.new_zeros(1), case.q_ends])
+def test_strided_pages_match_contiguous_outputs_and_state(batch, lanes, capacity):
+    case = Case(batch, lanes, capacity, length=16 * 1024, steps=2)
+    contiguous = case.key, case.key_scale
 
-    def replay(lengths):
+    def interleave_pages(tensor):
+        storage = tensor.new_empty((2 * tensor.size(0) + 1, *tensor.shape[1:]))
+        view = storage[1::2]
+        view.copy_(tensor)
+        return view
+
+    strided = tuple(interleave_pages(t) for t in contiguous)
+
+    def replay(pages):
+        case.key, case.key_scale = pages
         case.status.fill_(-1)
         steps = []
         for query in case.queries:
-            outputs = case.run(query, lengths)
+            outputs = case.run(query)
             steps.append([value.cpu() for value in (*outputs, case.status)])
         return steps
 
-    for expected, actual in zip(replay(case.q_ends), replay(prefix)):
-        for legacy_value, prefix_value in zip(expected, actual):
-            torch.testing.assert_close(prefix_value, legacy_value)
+    for expected, actual in zip(replay(contiguous), replay(strided)):
+        for expected_value, actual_value in zip(expected, actual):
+            torch.testing.assert_close(actual_value, expected_value)
 
 
 @pytest.mark.parametrize("position", [0, 1, -1], ids=["start", "interior", "end"])
 def test_invalid_prefix_preserves_status(position):
     case = Case(2, 4, 8192, length=8192, steps=1)
-    prefix = torch.cat([case.q_ends.new_zeros(1), case.q_ends])
+    prefix = case.q_prefix.clone()
     _, valid_hits, _, _ = case.run(case.queries[0], prefix)
     assert (valid_hits.cpu() >= 0).all()
     before = case.status.cpu()
@@ -294,8 +334,7 @@ def test_ragged_key_tiles_keep_order_and_state(lanes):
 
 @pytest.mark.parametrize(("batch", "lanes", "length"), [(1, 1, 4095), (1, 4, 8191), (33, 1, 2049)])
 def test_unsplit_short_prefix_keeps_order_and_state(batch, lanes, length):
-    # Short prefixes use the original score schedule. On a 32-Cube 950DT,
-    # 33 requests also exercise the single-query GM handoff between workers.
+    # Include a batch with more requests than Cube groups and a single visible top-k per row.
     case = Case(batch, lanes, 8192, length=length, steps=1)
     memory = torch.full((batch * case.capacity,), -1, dtype=torch.long)
     check_step(case, case.queries[0], memory)
@@ -310,7 +349,7 @@ def test_bad_lengths_preserve_status(invalid):
     before = case.status.clone()
     assert (before != -1).any()
     if invalid == "q_end":
-        case.q_ends[1] = case.q_ends[0]
+        case.q_prefix[1] = case.q_prefix[0]
     elif invalid == "key_too_long":
         case.k_lens[-1] = case.length + 1
     else:

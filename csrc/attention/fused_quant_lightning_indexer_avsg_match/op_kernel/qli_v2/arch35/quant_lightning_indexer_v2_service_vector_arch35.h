@@ -25,6 +25,8 @@
 #include "../arch35/vf/quant_lightning_indexer_v2_topk.h"
 
 #include "common/lightning_indexer_v2_service_vector_base_arch35.h"
+#include "../../avsg_row_handoff.h"
+#include "../../avsg_v2_scheduler.h"
 
 namespace QLIV2Kernel {
 using namespace QLIV2Common;
@@ -64,7 +66,18 @@ public:
     static constexpr bool IS_WEIGHT_FP16 = QLIV2T::isWeightFP16;
     __aicore__ inline QLIV2Vector(){};
     __aicore__ inline void ProcessVec1(const QLIV2Common::RunInfo& info);
-    __aicore__ inline void ProcessTopK(const QLIV2Common::RunInfo& info);
+    __aicore__ inline void ProcessTopK(const QLIV2Common::RunInfo& info,
+                                       const avsg_v2::ReductionPlan* stripe = nullptr);
+    __aicore__ inline void SetHandoff(avsg_fusion::LocalTopkRow* retained, uint32_t scoreStride)
+    {
+        retained_ = retained;
+        scoreStride_ = scoreStride;
+    }
+    __aicore__ inline void SetScoreRows(GlobalTensor<SCORE_T> scores, uint32_t stride)
+    {
+        scoreGm = scores;
+        scoreStride_ = stride;
+    }
     __aicore__ inline void ProcessLD();
     __aicore__ inline void InitBuffers(TPipe* pipe);
     __aicore__ inline void InitParams(const struct QLIV2Common::ConstInfo& constInfo,
@@ -115,6 +128,26 @@ protected:
     static constexpr uint64_t BLOCK_CUBE = 16;
 
 private:
+    avsg_fusion::LocalTopkRow* retained_ = nullptr;
+    uint32_t scoreStride_ = 0;
+
+    template <class Allocator>
+    __aicore__ inline void InitVectorScratch(Allocator* allocator);
+    template <class Allocator>
+    __aicore__ inline void InitLdScratch(Allocator* allocator);
+
+    // A retained LD owner can also produce an unrelated unsplit GM row.
+    // Only its final reduction (or a scheduler-approved sole direct producer) may write UB.
+    __aicore__ inline void PublishIndices(uint64_t offset, const DataCopyParams& params, bool finalOwner)
+    {
+        if (retained_ != nullptr && finalOwner) {
+            PipeBarrier<PIPE_V>();
+            DataCopy(retained_->GetRow(offset / topkCount_), indicesOutLocal_.ReinterpretCast<int32_t>(), topkCount_);
+            PipeBarrier<PIPE_V>();
+        } else {
+            DataCopyPad(indiceOutGm[offset], indicesOutLocal_.ReinterpretCast<int32_t>(), params);
+        }
+    }
     __aicore__ inline void GetKeyScale(const QLIV2Common::RunInfo& runInfo, LocalTensor<SCALE_T>& kScaleUB,
                                        int64_t batchId, int64_t startS2, int64_t getLen);
     // ================================Local Buffer区====================================
@@ -194,39 +227,50 @@ private:
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Vector<QLIV2T>::InitBuffers(TPipe* pipe)
 {
+    if (retained_ != nullptr) {
+        InitVectorScratch(&retained_->scratch);
+    } else {
+        InitVectorScratch(pipe);
+    }
+}
+
+template <typename QLIV2T>
+template <class Allocator>
+__aicore__ inline void QLIV2Vector<QLIV2T>::InitVectorScratch(Allocator* allocator)
+{
     // CeilDiv(x, CVRATIO): A5(CVRATIO=2)每个vec核处理一半，A6(CVRATIO=1)单核处理全部
-    pipe->InitBuffer(resMm1Buf_, 2 * CeilDiv(constInfo_.mBaseSizeMax, CVRATIO) * s2BaseSize_ * sizeof(QK_T));
+    allocator->InitBuffer(resMm1Buf_, 2 * CeilDiv(constInfo_.mBaseSizeMax, CVRATIO) * s2BaseSize_ * sizeof(QK_T));
     resMm1UB_ = resMm1Buf_.Get<QK_T>(); // qk
     // weight buffer按WEIGHT_T访问；UB_BANK_DEPTH_STRIDE的单位已经是字节，无需再乘数据类型大小。
-    pipe->InitBuffer(weightBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
+    allocator->InitBuffer(weightBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
     weightUB_ = weightBuf_.Get<WEIGHT_T>(); // weight
-    pipe->InitBuffer(weightTempBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
+    allocator->InitBuffer(weightTempBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
     weightTempUB_ = weightTempBuf_.Get<float>();
     // 大小：2(开dB) * 128 * 4 = 1KB
-    pipe->InitBuffer(kScaleBuf_, 2 * s2BaseSize_ * 16 * sizeof(SCALE_T));
+    allocator->InitBuffer(kScaleBuf_, 2 * s2BaseSize_ * 16 * sizeof(SCALE_T));
     kScaleUB_ = kScaleBuf_.Get<SCALE_T>(); // kScale
 
-    pipe->InitBuffer(qScaleBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
+    allocator->InitBuffer(qScaleBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * UB_BANK_DEPTH_STRIDE);
     qScaleUB_ = qScaleBuf_.Get<SCALE_T>(); // qScale
 
-    pipe->InitBuffer(outBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * s2BaseSize_ * sizeof(SCORE_T));
+    allocator->InitBuffer(outBuf_, 2 * CeilDiv(s1BaseSize_, CVRATIO) * s2BaseSize_ * sizeof(SCORE_T));
     vec1OutUB_ = outBuf_.Get<SCORE_T>(); // out
     // Topk
-    pipe->InitBuffer(mrgValueBuf_, (topkCountAlign256_ + trunkLen_) * sizeof(SCORE_T));
+    allocator->InitBuffer(mrgValueBuf_, (topkCountAlign256_ + trunkLen_) * sizeof(SCORE_T));
     // 大小：(topkCountAlign256_ + 每次排序长度) * sizeof(SCORE_T)
     mrgValueLocal_ = mrgValueBuf_.Get<SCORE_T>();
     valueOutLocal_ = mrgValueBuf_.Get<bfloat16_t>();
 
-    pipe->InitBuffer(indicesOutBuf_, topkCountAlign256_ * sizeof(uint32_t) + DUPSIZE);
+    allocator->InitBuffer(indicesOutBuf_, topkCountAlign256_ * sizeof(uint32_t) + DUPSIZE);
     // 大小：(topkCountAlign256_ + 64) * 4  64:duplicate刷-1需要额外空间
     indicesOutLocal_ = indicesOutBuf_.Get<uint32_t>();
 
-    pipe->InitBuffer(scoreOutBuf_, topkCountAlign256_ * sizeof(SCORE_T) + DUPSIZE);
+    allocator->InitBuffer(scoreOutBuf_, topkCountAlign256_ * sizeof(SCORE_T) + DUPSIZE);
     // (topkCountAlign256_ + 64) * sizeof(SCORE_T) 64:duplicate刷-1额外空间
     scoreOutLocal_ = scoreOutBuf_.Get<SCORE_T>();
 
     uint64_t topkSharedTmpSize = topkOp_.GetSharedTmpBufferSize();
-    pipe->InitBuffer(topkSharedTmpBuf_, topkSharedTmpSize);
+    allocator->InitBuffer(topkSharedTmpBuf_, topkSharedTmpSize);
     topkSharedTmpLocal_ = topkSharedTmpBuf_.Get<uint32_t>();
     topkOp_.InitBuffers(topkSharedTmpLocal_, indicesOutLocal_);
 
@@ -239,7 +283,19 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitBuffers(TPipe* pipe)
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Vector<QLIV2T>::InitLDBuffers(TPipe* pipe, const QLIV2Common::LdSplitCoreInfo& ldInfo)
 {
-    pipe->Reset();
+    if (retained_ != nullptr) {
+        retained_->scratch.Reset();
+        InitLdScratch(&retained_->scratch);
+    } else {
+        pipe->Reset();
+        InitLdScratch(pipe);
+    }
+}
+
+template <typename QLIV2T>
+template <class Allocator>
+__aicore__ inline void QLIV2Vector<QLIV2T>::InitLdScratch(Allocator* allocator)
+{
 
     // 根据sparseCount动态计算LD的trunk长度，使LD阶段UB占用尽量接近248KB且不超限
     //
@@ -255,9 +311,10 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitLDBuffers(TPipe* pipe, const QLI
     constexpr uint32_t OUTPUT_PAD_BYTES = 64 * (sizeof(uint32_t) + sizeof(SCORE_T) + sizeof(bfloat16_t));
     const uint32_t fixedBytes = TOPK_FIXED_BYTES + OUTPUT_PAD_BYTES;
 
-    uint32_t availForTrunk = (LD_UB_TARGET_BYTES > 20 * topkCountAlign256_ + fixedBytes) ?
-                                 (LD_UB_TARGET_BYTES - 20 * topkCountAlign256_ - fixedBytes) :
-                                 0;
+    const uint32_t reservedBytes = retained_ == nullptr ? 0 : retained_->StorageBytes();
+    const uint32_t available = LD_UB_TARGET_BYTES - reservedBytes;
+    uint32_t availForTrunk = (available > 20 * topkCountAlign256_ + fixedBytes) ?
+                                 available - 20 * topkCountAlign256_ - fixedBytes : 0;
     trunkLenLd_ = availForTrunk / 8;
     // trunkLenLd_向下对齐到256，确保LD阶段UB不超限且满足topk直方图对齐要求
     trunkLenLd_ = (trunkLenLd_ / 256) * 256;
@@ -265,16 +322,16 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitLDBuffers(TPipe* pipe, const QLI
     // 更新topkOp_的trunkLen，使GetSharedTmpBufferSize返回正确尺寸
     topkOp_.Init(topkCount_, trunkLenLd_);
 
-    pipe->InitBuffer(ldIndexBuf_, (topkCountAlign256_ + trunkLenLd_) * sizeof(uint32_t));
-    pipe->InitBuffer(indicesOutBuf_, (topkCountAlign256_ + 64) * sizeof(uint32_t));
-    pipe->InitBuffer(mrgValueBuf_, (topkCountAlign256_ + trunkLenLd_) * sizeof(SCORE_T));
-    pipe->InitBuffer(scoreOutBuf_, (topkCountAlign256_ + 64) * sizeof(SCORE_T));
-    pipe->InitBuffer(valueOutBuf_, (topkCountAlign256_ + 64) * sizeof(bfloat16_t));
+    allocator->InitBuffer(ldIndexBuf_, (topkCountAlign256_ + trunkLenLd_) * sizeof(uint32_t));
+    allocator->InitBuffer(indicesOutBuf_, (topkCountAlign256_ + 64) * sizeof(uint32_t));
+    allocator->InitBuffer(mrgValueBuf_, (topkCountAlign256_ + trunkLenLd_) * sizeof(SCORE_T));
+    allocator->InitBuffer(scoreOutBuf_, (topkCountAlign256_ + 64) * sizeof(SCORE_T));
+    allocator->InitBuffer(valueOutBuf_, (topkCountAlign256_ + 64) * sizeof(bfloat16_t));
     // 补齐topk共享tmp buffer分配：pipe->Reset()后原topkSharedTmpBuf_已释放，
     // 需重新分配并重新绑定topkOp_内部指针，避免悬垂指针
     // Re-allocate topk shared tmp buffer: pipe->Reset() freed the original
     // topkSharedTmpBuf_; re-allocate and rebind topkOp_ internal pointers
-    pipe->InitBuffer(topkSharedTmpBuf_, topkOp_.GetSharedTmpBufferSize());
+    allocator->InitBuffer(topkSharedTmpBuf_, topkOp_.GetSharedTmpBufferSize());
 
     ldIndexLocal_ = ldIndexBuf_.Get<uint32_t>();
     indicesOutLocal_ = indicesOutBuf_.Get<uint32_t>();
@@ -620,13 +677,13 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
     int64_t vec1OutGmOffset =
         blockId_ % CVRATIO == 0 ?
             curS2Idx :
-            s1BaseSizePerAIV * QLIV2Common::Align((uint64_t)constInfo_.kSeqSize, (uint64_t)s2BaseSize_) + curS2Idx;
+            s1BaseSizePerAIV * uint64_t(scoreStride_) + curS2Idx;
     DataCopyExtParams copyOutParams;
     copyOutParams.blockCount = curAivS1ProcNum;
     copyOutParams.blockLen = s2BaseSize_ * sizeof(SCORE_T);
     copyOutParams.srcStride = (UB_BANK_DEPTH_STRIDE - copyOutParams.blockLen) / 32;
     copyOutParams.dstStride =
-        (QLIV2Common::Align((uint64_t)constInfo_.kSeqSize, (uint64_t)s2BaseSize_) - s2BaseSize_) * sizeof(SCORE_T);
+        (uint64_t(scoreStride_) - s2BaseSize_) * sizeof(SCORE_T);
     DataCopyPad(scoreGm[vec1OutGmOffset], outBase, copyOutParams);
     SetFlag<HardEvent::MTE3_V>(VEC1_MTE3_V_EVENT + pingpong);
     CrossCoreSetFlag<QLIV2Common::ConstInfo::QLIV2_SYNC_MODE4, PIPE_V>(
@@ -634,7 +691,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
 }
 
 template <typename QLIV2T>
-__aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunInfo& info)
+__aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunInfo& info,
+                                                        const avsg_v2::ReductionPlan* stripe)
 {
     SetFlag<HardEvent::MTE3_MTE2>(MTE3_MTE2_EVENT);
     WaitFlag<HardEvent::MTE3_MTE2>(MTE3_MTE2_EVENT);
@@ -646,6 +704,10 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
     int64_t curAivS1Idx = curS1Idx + (blockId_ % CVRATIO) * CeilDiv(curS1ProcNum, CVRATIO);
     int64_t curAivS1ProcNum = (blockId_ % CVRATIO == 0) ? CeilDiv(curS1ProcNum, CVRATIO) : curS1ProcNum / CVRATIO;
 
+    if (stripe != nullptr) {
+        curAivS1Idx = stripe->firstRow;
+        curAivS1ProcNum = stripe->rowCount;
+    }
     // LD 需要搬运到的起始位置 32字节
     int64_t ldDstOffset = (info.isNeedLD) ? curS2StartIdx : 0;
     AscendC::DataCopyExtParams copyInParams;
@@ -683,8 +745,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
             SetFlag<HardEvent::MTE3_MTE2>(MTE3_MTE2_EVENT);
             WaitFlag<HardEvent::MTE3_MTE2>(MTE3_MTE2_EVENT);
         }
-        uint32_t rowIdx = blockId_ % CVRATIO * CeilDiv(curS1ProcNum, CVRATIO) + i;
-        uint32_t vecOffset = blockId_ % CVRATIO * CeilDiv(s1BaseSize_, CVRATIO) + i;
+        uint32_t rowIdx = curAivS1Idx - curS1Idx + i;
+        uint32_t vecOffset = avsg_v2::ScoreRowSlot(rowIdx, curS1ProcNum, s1BaseSize_);
         int64_t outputIdxOffset = 0;
         if (info.isOutputIdxOffsetValid) {
             outputIdxOffset = outputIdxOffsetGm.GetValue(info.outputIdxCoreOffset + rowIdx * kHeadNum_);
@@ -708,8 +770,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
             Duplicate(indicesOutLocal_.ReinterpretCast<int32_t>(), neg, topkCount_);
             SetFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
             WaitFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
-            AscendC::DataCopyPad(indiceOutGm[info.indiceOutOffset + (curS1Idx + rowIdx) * topkCount_],
-                                 indicesOutLocal_.ReinterpretCast<int32_t>(), copyOutParams);
+            PublishIndices(info.indiceOutOffset + (curS1Idx + rowIdx) * topkCount_, copyOutParams,
+                           stripe != nullptr || !ldInfo_.isLdCoreEnable);
             SetFlag<HardEvent::MTE3_V>(TOPK_MTE3_V_EVENT);
             if (returnValueFlag) {
                 WaitFlag<HardEvent::MTE3_V>(TOPK_MTE3_V_EVENT);
@@ -759,7 +821,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
                 AscendC::DataCopyPadExtParams<SCORE_T> padParams{true, 0, 0, 0};
                 AscendC::DataCopyPad(
                     mrgValueLocal_,
-                    scoreGm[vecOffset * QLIV2Common::Align((uint64_t)constInfo_.kSeqSize, (uint64_t)s2BaseSize_) +
+                    scoreGm[vecOffset * uint64_t(scoreStride_) +
                             ldDstOffset],
                     copyInParams, padParams);
                 SetFlag<HardEvent::MTE2_V>(TOPK_MTE2_V_EVENT);
@@ -782,8 +844,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
                         if (topkCount_ > trunkLen_) {
                             copyInParams.blockLen = topkCountAlign256_ * sizeof(SCORE_T); // byte
                             AscendC::DataCopyPad(scoreOutLocal_,
-                                                 scoreGm[vecOffset * QLIV2Common::Align((uint64_t)constInfo_.kSeqSize,
-                                                                                        (uint64_t)s2BaseSize_) +
+                                                 scoreGm[vecOffset * uint64_t(scoreStride_) +
                                                          ldDstOffset],
                                                  copyInParams, padParams);
                             SetFlag<HardEvent::MTE2_V>(TOPK_MTE2_V_EVENT);
@@ -795,8 +856,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
                         } else {
                             copyInParams.blockLen = trunkLen_ * sizeof(SCORE_T); // byte
                             AscendC::DataCopyPad(mrgValueLocal_,
-                                                 scoreGm[vecOffset * QLIV2Common::Align((uint64_t)constInfo_.kSeqSize,
-                                                                                        (uint64_t)s2BaseSize_) +
+                                                 scoreGm[vecOffset * uint64_t(scoreStride_) +
                                                          ldDstOffset],
                                                  copyInParams, padParams);
                             SetFlag<HardEvent::MTE2_V>(TOPK_MTE2_V_EVENT);
@@ -815,12 +875,12 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
                         validTrunkLen = (topkCountAlign256_ + (loopIdx - 1) * trunkLen_ + trunkLen_) > validS2Len ?
                                             (validS2Len - topkCountAlign256_) % trunkLen_ :
                                             trunkLen_;
-                        offset = vecOffset * QLIV2Common::Align((uint64_t)constInfo_.kSeqSize, (uint64_t)s2BaseSize_) +
+                        offset = vecOffset * uint64_t(scoreStride_) +
                                  topkCountAlign256_ + (loopIdx - 1) * trunkLen_ + ldDstOffset;
                     } else {
                         validTrunkLen =
                             (loopIdx * trunkLen_ + trunkLen_) > validS2Len ? validS2Len % trunkLen_ : trunkLen_;
-                        offset = vecOffset * QLIV2Common::Align((uint64_t)constInfo_.kSeqSize, (uint64_t)s2BaseSize_) +
+                        offset = vecOffset * uint64_t(scoreStride_) +
                                  loopIdx * trunkLen_ + ldDstOffset;
                     }
 
@@ -870,7 +930,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
                 copyInParams.blockLen = QLIV2Common::Align(validS2Len, (int32_t)32) * sizeof(SCORE_T);
                 AscendC::DataCopyPad(
                     scoreOutLocal_,
-                    scoreGm[vecOffset * QLIV2Common::Align((uint64_t)constInfo_.kSeqSize, (uint64_t)s2BaseSize_) +
+                    scoreGm[vecOffset * uint64_t(scoreStride_) +
                             ldDstOffset],
                     copyInParams, padParams);
                 SetFlag<HardEvent::MTE2_V>(TOPK_MTE2_V_EVENT);
@@ -919,8 +979,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessTopK(const QLIV2Common::RunIn
 
             SetFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
             WaitFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
-            AscendC::DataCopyPad(indiceOutGm[info.indiceOutOffset + (curS1Idx + rowIdx) * topkCount_],
-                                 indicesOutLocal_.ReinterpretCast<int32_t>(), copyOutParams);
+            PublishIndices(info.indiceOutOffset + (curS1Idx + rowIdx) * topkCount_, copyOutParams,
+                           stripe != nullptr || !ldInfo_.isLdCoreEnable);
             if (returnValueFlag) {
                 AscendC::DataCopyParams copyOutValueParams;
                 copyOutValueParams.blockCount = 1;
@@ -1074,7 +1134,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
             }
 
             PipeBarrier<PIPE_V>();
-            topkOp_.LdTopK(mrgValueLocal_, ldIndexLocal_, indicesOutLocal_, scoreOutLocal_, s2LenAlign, j,
+            topkOp_.LdTopK(mrgValueLocal_, ldIndexLocal_, indicesOutLocal_, scoreOutLocal_, s2LenAlign, i,
                            ldProcessNum);
             if (topkCountAlign256_ != topkCount_) {
                 uint64_t mask[2] = {0, 0};
@@ -1097,9 +1157,11 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
                           topkCountAlign256_ - (topkCount_ / 64 * 64 + 64));
             }
 
-            PipeBarrier<PIPE_V>();
-            AscendC::DataCopy(ldIndexLocal_, indicesOutLocal_, copyBytes);
-            AscendC::DataCopy(mrgValueLocal_, scoreOutLocal_, copyBytes);
+            if (i + 1 < ldProcessNum) {
+                PipeBarrier<PIPE_V>();
+                AscendC::DataCopy(ldIndexLocal_, indicesOutLocal_, copyBytes);
+                AscendC::DataCopy(mrgValueLocal_, scoreOutLocal_, copyBytes);
+            }
         }
         if (returnValueFlag) {
             PipeBarrier<PIPE_V>();
@@ -1112,8 +1174,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessLD()
         WaitFlag<HardEvent::V_MTE3>(TOPK_V_MTE3_EVENT);
         uint64_t indiceOutGmOffset =
             ldInfo_.indiceOutCoreOffset + (ldInfo_.mStart + j) * constInfo_.kHeadNum * topkCount_;
-        AscendC::DataCopyPad(indiceOutGm[indiceOutGmOffset], indicesOutLocal_.ReinterpretCast<int32_t>(),
-                             copyOutParams);
+        PublishIndices(indiceOutGmOffset, copyOutParams, true);
         if (returnValueFlag) {
             AscendC::DataCopyPad(valueOutGm[indiceOutGmOffset], valueOutLocal_, copyOutValueParams);
         }

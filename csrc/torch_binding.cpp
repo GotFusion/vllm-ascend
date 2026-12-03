@@ -2969,10 +2969,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 // Pybind on other platform
 TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
 {
-    ops.def("npu_fused_quant_lightning_indexer_avsg_match(Tensor query, Tensor key, Tensor weights, "
-            "Tensor query_dequant_scale, Tensor key_dequant_scale, Tensor actual_seq_lengths_query, "
-            "Tensor actual_seq_lengths_key, Tensor block_table, Tensor hot_block_table, Tensor(a!) status) "
-            "-> (Tensor slots, Tensor hits, Tensor mapping, Tensor counts)");
+    ops.def(vllm_ascend::avsg::kFusedQuantIndexerMatchSchema);
     ops.impl("npu_fused_quant_lightning_indexer_avsg_match", torch::kPrivateUse1,
              &vllm_ascend::avsg::fused_quant_lightning_indexer_avsg_match);
     ops.impl("npu_fused_quant_lightning_indexer_avsg_match", torch::kMeta,

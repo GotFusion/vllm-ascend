@@ -22,6 +22,10 @@ TILING_DATA_FIELD_DEF(uint32_t, capacity)
 TILING_DATA_FIELD_DEF(uint32_t, ubBytes)
 TILING_DATA_FIELD_DEF(uint32_t, vectorCores)
 TILING_DATA_FIELD_DEF(uint32_t, hasQueryStart)
+TILING_DATA_FIELD_DEF(uint32_t, cmpRatio)
+TILING_DATA_FIELD_DEF(uint32_t, returnValue)
+TILING_DATA_FIELD_DEF(int32_t, maxSeqlenQ)
+TILING_DATA_FIELD_DEF(uint32_t, quantMode)
 END_TILING_DATA_DEF
 REGISTER_TILING_DATA_CLASS(FusedQuantLightningIndexerAvsgMatch, FusedQuantLightningIndexerAvsgMatchTilingData)
 }  // namespace optiling
