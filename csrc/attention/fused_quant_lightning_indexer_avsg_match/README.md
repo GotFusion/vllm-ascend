@@ -48,4 +48,12 @@ The Ascend 950 package includes the operator through the normal vLLM Ascend cust
 pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_fused_quant_lightning_indexer_avsg_match.py
 ```
 
+The V2 scheduler has a standalone host test. From the repository root, run the following to check producer tile coverage, reduction ownership and workspace bounds:
+
+```sh
+op=csrc/attention/fused_quant_lightning_indexer_avsg_match
+g++ -std=c++17 -O2 "$op/tests/test_avsg_v2_scheduler.cpp" -o /tmp/test_avsg_v2_scheduler
+/tmp/test_avsg_v2_scheduler
+```
+
 The indexer sources are pinned in the [source notice](op_kernel/qli/NOTICE). The AVSG implementation is based on [the recipes Match kernel](https://gitcode.com/wangzhenwu/cann-recipes-infer_sjy/blob/d107a3e106866344c05c6ba58948ab1f196c6169/ops/ascendc/src/avsg_match/op_kernel/avsg_match_split_bs_reuse_vec.h). The imported device sources carry the [CANN Open Software License 2.0](LICENSE).
