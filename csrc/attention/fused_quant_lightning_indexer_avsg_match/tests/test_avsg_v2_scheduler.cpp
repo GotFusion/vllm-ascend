@@ -612,6 +612,28 @@ void CheckStripeCutoffs(RunCounts& count)
     CHECK(Verify(s, cfg, count).front().tier == Tier::LongDecode);
 }
 
+void CheckQuantizedStripePolicy(RunCounts& count)
+{
+    // With 32 Cubes, B=2 produces 4K-key stripes and B=4 produces 8K-key stripes.
+    for (uint32_t batch : {2U, 4U}) {
+        for (uint32_t rows : {1U, 4U}) {
+            const auto s = Uniform(batch, rows, 65536);
+            auto cfg = MakeConfig(s, 32, 1, 2048, 32, Q4Mode::ParallelRows);
+            for (bool plainFp8 : {false, true}) {
+                cfg.stripeTopkMultiplier = plainFp8 ? SelectStripeTopkMultiplier<true>(rows)
+                                                   : SelectStripeTopkMultiplier<false>(rows);
+#if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
+                CHECK(cfg.stripeTopkMultiplier == AVSG_TEST_STRIPE_TOPK_MULTIPLIER);
+                const bool expectStripe = batch <= AVSG_TEST_STRIPE_TOPK_MULTIPLIER;
+#else
+                const bool expectStripe = batch == 2 || !plainFp8 || rows != 1;
+#endif
+                CHECK(Verify(s, cfg, count).front().tier == (expectStripe ? Tier::ScoreStripe : Tier::LongDecode));
+            }
+        }
+    }
+}
+
 void CheckExtendedCases(RunCounts& count)
 {
     // Sweep every batch size, rotating query span, head count, KV length
@@ -765,6 +787,7 @@ int main()
         CheckSequenceAccessor();
         CheckDecodeCases(count);
         CheckStripeCutoffs(count);
+        CheckQuantizedStripePolicy(count);
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "
                   << count.ldCases << " LongDecode), " << count.tiles << " reference tiles\n";

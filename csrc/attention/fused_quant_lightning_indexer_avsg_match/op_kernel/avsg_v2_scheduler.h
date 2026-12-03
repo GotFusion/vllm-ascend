@@ -19,6 +19,22 @@ constexpr uint32_t kMaxCubes = 64;
 constexpr uint32_t kMaxBatch = 128;
 constexpr uint32_t kMaxDecodeRows = 14;
 constexpr uint32_t kDefaultStripeTopkMultiplier = 4;
+constexpr uint32_t kSingleQueryFp8StripeTopkMultiplier = 2;
+
+// FP8 single-row decode crosses over to shard-local top-k at shorter stripes.
+// Profiling builds can vary the threshold independently of the Match handoff.
+template <bool PlainFp8>
+AVSG_SCHED_INLINE uint32_t SelectStripeTopkMultiplier(uint32_t maxQueryRows)
+{
+#if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
+    static_assert(AVSG_TEST_STRIPE_TOPK_MULTIPLIER >= 0 && AVSG_TEST_STRIPE_TOPK_MULTIPLIER <= 32,
+                  "test stripe multiplier must be between 0 (LongDecode) and 32");
+    (void)maxQueryRows;
+    return AVSG_TEST_STRIPE_TOPK_MULTIPLIER;
+#else
+    return PlainFp8 && maxQueryRows == 1 ? kSingleQueryFp8StripeTopkMultiplier : kDefaultStripeTopkMultiplier;
+#endif
+}
 
 enum class Tier { ScoreStripe, LongDecode };
 enum class Q4Mode { ParallelRows, RetainFour };

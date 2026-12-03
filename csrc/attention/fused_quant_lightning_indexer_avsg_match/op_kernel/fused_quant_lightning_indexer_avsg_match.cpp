@@ -2,6 +2,8 @@
  * Licensed under the CANN Open Software License Agreement Version 2.0.
  * See ../LICENSE.
  */
+#include <type_traits>
+
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
 
@@ -33,15 +35,6 @@ constexpr bool RETAIN_FOUR = AVSG_TEST_HANDOFF_MODE == 2;
 #else
 constexpr bool FORCE_GM = false;
 constexpr bool RETAIN_FOUR = false;
-#endif
-
-// Calibrate the longest eligible score stripe without changing the Torch ABI or handoff policy.
-#if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
-static_assert(AVSG_TEST_STRIPE_TOPK_MULTIPLIER >= 0 && AVSG_TEST_STRIPE_TOPK_MULTIPLIER <= 32,
-              "test stripe multiplier must be between 0 (LongDecode) and 32");
-constexpr uint32_t STRIPE_TOPK_MULTIPLIER = AVSG_TEST_STRIPE_TOPK_MULTIPLIER;
-#else
-constexpr uint32_t STRIPE_TOPK_MULTIPLIER = avsg_v2::kDefaultStripeTopkMultiplier;
 #endif
 
 // All MIX participants inspect the same lengths before their first handshake.
@@ -121,7 +114,7 @@ __aicore__ inline void RunQuantized(
     const avsg_v2::Config config{shape.bSize, shape.tSize, shape.gSize, shape.sparseCount, shape.usedCoreNum,
                                  shape.cmpRatio, RETAIN_FOUR ? avsg_v2::Q4Mode::RetainFour
                                                             : avsg_v2::Q4Mode::ParallelRows,
-                                 STRIPE_TOPK_MULTIPLIER};
+                                 avsg_v2::SelectStripeTopkMultiplier<std::is_same_v<LiKernel, Fp8>>(shape.maxSeqlenQ)};
     avsg_v2::CorePlan plan;
     LocalRequests local;
     if (!ValidDecodeLengths(lengths, shape) ||
