@@ -5,6 +5,8 @@ import pytest
 import torch
 from torch.utils.cpp_extension import load
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.avsg_match_reference import cpu_avsg_match
+
 
 @pytest.fixture(scope="module")
 def prepare_outputs(tmp_path_factory):
@@ -186,3 +188,27 @@ def test_actual_950dt_ub_budget(prepare_outputs, q, li_peak, ld_trunk):
     assert budget(li_peak, 512, 8192, q)[-1]
     assert not budget(253952, 32768, 8192, q)[-1]
     assert budget(32768, 512, 8192, q)[3] == 0
+
+
+@pytest.mark.parametrize(
+    ("positions", "winner"),
+    [([0, 31], 0), ([0, 32], 32), ([60, 61, 62, 63, 64, 65], 64), ([793, 1238, 1803, 1815], 1803)],
+)
+def test_cpu_reference_950dt_duplicate_bucket(positions, winner):
+    capacity, page, residue = 4096, 128, 3072
+    ids = torch.arange(2048, dtype=torch.int32)
+    for i, position in enumerate(positions):
+        ids[position] = residue + i * capacity
+    length = 65536
+    before = torch.full((1, capacity * 2), -1, dtype=torch.int32)
+    full = torch.arange(length // page).int().view(1, -1)
+    hot = torch.arange(capacity // page).int().view(1, -1)
+    slots, hits, mapping, counts, after = cpu_avsg_match(ids.view(1, 1, -1), before, full, hot, [0, 1], [length], page)
+    torch.testing.assert_close(slots.flatten(), torch.arange(len(ids), dtype=torch.int32))
+    torch.testing.assert_close(mapping[0, 0, :, 0], ids)
+    torch.testing.assert_close(mapping[0, 0, :, 1], slots.flatten())
+    assert hits.item() == 0 and counts.item() == len(ids)
+    # All inserted records stay resident; the common bucket references exactly one of the candidates.
+    state = after.view(capacity, 2)
+    torch.testing.assert_close(state[: len(ids), 0], (8 << 24) | ids)
+    assert state[residue * 2039 % capacity, 1].item() == ((int(ids[winner]) * capacity) & 0x7FFFFF) | winner

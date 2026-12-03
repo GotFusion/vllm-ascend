@@ -12,6 +12,7 @@ LIVE = 8 << RECORD_SHIFT
 HASH_MULTIPLIER = 2039
 STRIDE_MULTIPLIER = 7
 PROBES = 4
+SCATTER_GROUP = 32
 
 
 def _age(state):
@@ -52,6 +53,18 @@ def _victims(state, count):
         _age(state)
 
 
+def _scatter_buckets(table, buckets, entries):
+    # Tested on Ascend 950DT with CANN 9.3. The Scatter API specifies no winner
+    # for repeated offsets. This build favors the latest 32-element group and
+    # the earliest lane of that group. Positions are in the compacted write list.
+    group, lane = np.divmod(np.arange(len(buckets)), SCATTER_GROUP)
+    priority = group * SCATTER_GROUP + (SCATTER_GROUP - 1 - lane)
+    winner = np.full(table.shape, -1, dtype=priority.dtype)
+    np.maximum.at(winner, buckets, priority)
+    chosen = priority == winner[buckets]
+    table[buckets[chosen]] = entries[chosen]
+
+
 def _match_request(tokens, state, length, cold, hot, page_size, slots, mapping, counts):
     capacity = len(state)
     _age(state)
@@ -77,11 +90,7 @@ def _match_request(tokens, state, length, cold, hot, page_size, slots, mapping, 
         slots[t, missing] = allocated
         state[allocated, 0] = LIVE | miss_ids
         entries = ((miss_ids[writable] * capacity) & FINGERPRINT_MASK) | allocated[writable]
-        # The source's scalar Scatter visits compacted misses in input order.
-        # Keep the last write to each bucket explicitly for repeated destinations.
-        pending = buckets[writable]
-        unique, last = np.unique(pending[::-1], return_index=True)
-        state[unique, 1] = entries[::-1][last]
+        _scatter_buckets(state[:, 1], buckets[writable], entries)
         mapping[t, :count, 0] = cold[miss_ids // page_size] * page_size + miss_ids % page_size
         mapping[t, :count, 1] = hot[allocated // page_size] * page_size + allocated % page_size
 
