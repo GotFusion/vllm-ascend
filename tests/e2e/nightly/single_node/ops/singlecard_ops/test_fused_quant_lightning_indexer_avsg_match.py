@@ -162,6 +162,29 @@ def test_persistent_match(batch, lanes, capacity):
     check_step(case, case.queries[1], memory)
 
 
+@pytest.mark.parametrize("capacity", [4096, 8192])
+def test_single_query_rollback_clears_resident_tail(capacity):
+    length = 16 * 1024
+    case = Case(batch=1, lanes=1, capacity=capacity, length=length, steps=1)
+    # The last K keys win on step one. Two lower-scoring keys enter Top-K
+    # after the caller rolls back the final two tokens on step two.
+    logical = torch.arange(length - TOPK - 2, length)
+    key = torch.zeros(case.key.shape, dtype=torch.bfloat16)
+    scores = torch.ones(logical.shape, dtype=key.dtype)
+    scores[:2] = 0.25
+    key[case.full_pages[0, logical // PAGE].long(), logical % PAGE, 0, 0] = scores
+    case.key = key.to(torch.float8_e4m3fn).npu()
+    query = torch.ones(case.queries[0].shape, dtype=torch.bfloat16).to(torch.float8_e4m3fn).npu()
+    memory = torch.full((capacity,), -1, dtype=torch.long)
+
+    check_step(case, query, memory)
+    old_tokens = case.status.cpu().view(capacity, 2)[:, 0] & TOKEN_MASK
+    assert torch.isin(logical[-2:], old_tokens).all()
+    case.key_lengths = [length - 2]
+    case.k_lens.fill_(length - 2)
+    check_step(case, query, memory)
+
+
 @pytest.mark.parametrize(("batch", "lanes", "capacity"), [(1, 1, 4096), (8, 4, 8192)])
 def test_query_prefix_replays_legacy_outputs_and_state(batch, lanes, capacity):
     case = Case(batch, lanes, capacity, length=8192, steps=2)

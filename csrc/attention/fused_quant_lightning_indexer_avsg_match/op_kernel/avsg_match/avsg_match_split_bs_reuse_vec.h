@@ -635,16 +635,17 @@ private:
         freeBufLocal_ = selKvActSeqLocal[selKvActSeqUb_ / sizeof(int32_t)];
         TempBufferCursor rootCursor(freeBufLocal_, tmpbuffUb_); // Per-core scratch cursor.
 
-        AscendC::Duplicate(selKvActSeqLocal, 0, selKvActSeqUb_ / sizeof(int32_t));
-        AscendC::Duplicate(freeBufLocal_, 0, tmpbuffUb_ / sizeof(int32_t));
-        PipeBarrier<PIPE_ALL>();
-
         // 在 batch 循环前，一次性将当前核负责的元素范围
         int32_t firstBatchId = blkIdx_ * tiling_->stageOneMainCoreBsLoopNum;
         int32_t lastBatchId = firstBatchId + stageOneLoopNum_ - 1;
         int64_t gmStart = GetQueryBoundary(firstBatchId) * tiling_->headnum;
         int64_t gmEnd = GetQueryBoundary(lastBatchId + 1) * tiling_->headnum;
         LocalTensor<int32_t> mismatchNumLocal = rootCursor.Alloc<int32_t>(gmEnd - gmStart);
+        // Limit initialization to the counter slices exported at the end of this worker.
+        // Status, page tables, and per-row temporaries are populated by their producers.
+        AscendC::Duplicate(selKvActSeqLocal, 0, stageOneLoopNum_);
+        AscendC::Duplicate(mismatchNumLocal, 0, gmEnd - gmStart);
+        PipeBarrier<PIPE_ALL>();
 
         int64_t curFullKvSeqLen = 0;
         int64_t curFullQSeqLen = 0;
@@ -717,6 +718,8 @@ private:
                 }
             }
             selKvActSeqLocal.SetValue(loopIdx, reusedNum);
+            // A single-query call can follow a rollback. Even then a live input
+            // slot can hold a token at or beyond the current key length.
             ClearMtpTokens(statusLocal, curFullKvSeqModify + 1, tiling_->statesize);
             SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
             CopyOutState(loopIdx, statusLocal);
