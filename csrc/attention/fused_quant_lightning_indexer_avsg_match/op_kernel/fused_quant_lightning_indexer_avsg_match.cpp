@@ -21,7 +21,7 @@ using Lengths = avsg_v2::SequenceLengths<const __gm__ int32_t*>;
 
 constexpr uint32_t EMPTY_AVSG_TOKEN = 0x00ffffffU;
 
-// Standalone test OPPs exercise alternative transports with the same Torch ABI.
+// Standalone OPP test builds exercise alternative transports with the same Torch ABI.
 #if defined(AVSG_TEST_HANDOFF_MODE)
 static_assert(AVSG_TEST_HANDOFF_MODE == 1 || AVSG_TEST_HANDOFF_MODE == 2,
               "test handoff mode must be 1 (GM) or 2 (four rows in UB)");

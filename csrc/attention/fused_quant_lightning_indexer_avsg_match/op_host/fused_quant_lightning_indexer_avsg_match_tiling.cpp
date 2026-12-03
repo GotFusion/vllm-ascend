@@ -15,11 +15,25 @@ using namespace avsg_match;
 constexpr uint32_t kQueriesPerCubeTile = 4;
 constexpr uint32_t kVectorsPerCube = 2;
 
+constexpr std::array<size_t, UsedQueries> kInputRanks{3, 4, 2, 2, 3, 1, 1, 2, 2, 2};
+
+// For view inputs, use the public logical shape when GE has it. Some ACLNN
+// bridges expose a flat backing allocation as the origin shape and keep the
+// view dimensions in the ND storage shape. Other inputs are canonical ND.
+const gert::Shape& InputShape(const gert::StorageShape& input, size_t index)
+{
+    if ((index == Key || index == KeyScale || index == Status) &&
+        input.GetOriginShape().GetDimNum() == kInputRanks[index]) {
+        return input.GetOriginShape();
+    }
+    return input.GetStorageShape();
+}
+
 // Some ACLNN launchers omit view strides from the tiling context. In that
 // case the adapter provides the actual page stride as an attribute.
 bool ReadPageStride(gert::TilingContext* context, Input index, int64_t attr, uint32_t& result)
 {
-    const auto& shape = context->GetInputShape(index)->GetOriginShape();
+    const auto& shape = InputShape(*context->GetInputShape(index), index);
     const auto* strides = context->GetRequiredInputStride(index);
     if (strides == nullptr || strides->GetDimNum() == 0) {
         strides = context->GetInputStride(index);
@@ -68,20 +82,19 @@ ge::graphStatus Tile(gert::TilingContext* context)
                     context->GetOptionalInputShape(CompressionResidual) != nullptr,
                 OP_LOGE(context->GetNodeName(), "Expected FP8 causal decode without padding or compression."),
                 return ge::GRAPH_FAILED);
-    constexpr std::array<size_t, UsedQueries> ranks{3, 4, 2, 2, 3, 1, 1, 2, 2, 2};
     constexpr std::array<ge::DataType, UsedQueries> types{
         ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT8_E4M3FN, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT,
         ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32, ge::DT_INT32};
-    for (size_t i = 0; i < ranks.size(); ++i) {
+    for (size_t i = 0; i < kInputRanks.size(); ++i) {
         const auto* input = context->GetInputShape(i);
         const auto* desc = context->GetInputDesc(i);
-        OP_CHECK_IF(input == nullptr || desc == nullptr || input->GetOriginShape().GetDimNum() != ranks[i] ||
+        OP_CHECK_IF(input == nullptr || desc == nullptr || InputShape(*input, i).GetDimNum() != kInputRanks[i] ||
                         desc->GetDataType() != types[i],
                     OP_LOGE(context->GetNodeName(), "Input %zu has an invalid rank or dtype.", i),
                     return ge::GRAPH_FAILED);
     }
     const auto shape = [context](Input input) -> const gert::Shape& {
-        return context->GetInputShape(input)->GetOriginShape();
+        return InputShape(*context->GetInputShape(input), input);
     };
     const int64_t rows = shape(Query).GetDim(0);
     const int64_t batch = shape(KeyLengths).GetDim(0);
@@ -120,6 +133,9 @@ ge::graphStatus Tile(gert::TilingContext* context)
                 OP_LOGE(context->GetNodeName(), "Expected packed page contents and a valid K/scale page stride."),
                 return ge::GRAPH_FAILED);
     const auto* stateStride = context->GetRequiredInputStride(Status);
+    if (stateStride == nullptr || stateStride->GetDimNum() == 0) {
+        stateStride = context->GetInputStride(Status);
+    }
     if (stateStride != nullptr && stateStride->GetDimNum() > 0) {
         OP_CHECK_IF(stateStride->GetDimNum() != 2 || stateStride->GetStride(1) != 1 ||
                         (batch > 1 && stateStride->GetStride(0) != 2 * capacity),
@@ -130,7 +146,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     for (size_t i = 0; i < expected.size(); ++i) {
         const auto* output = context->GetOutputShape(i);
         const auto* desc = context->GetOutputDesc(i);
-        OP_CHECK_IF(output == nullptr || desc == nullptr || output->GetOriginShape() != expected[i] ||
+        OP_CHECK_IF(output == nullptr || desc == nullptr || output->GetStorageShape() != expected[i] ||
                         desc->GetDataType() != ge::DT_INT32,
                     OP_LOGE(context->GetNodeName(), "Output %zu has an invalid shape or dtype.", i),
                     return ge::GRAPH_FAILED);
