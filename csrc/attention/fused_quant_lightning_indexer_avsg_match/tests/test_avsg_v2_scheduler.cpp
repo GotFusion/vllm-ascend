@@ -585,6 +585,33 @@ void CheckDecodeCases(RunCounts& count)
     }
 }
 
+void CheckStripeCutoffs(RunCounts& count)
+{
+    constexpr uint32_t topk = 2048, cores = 32, keys = 65536;
+    for (uint32_t batch : {1U, 2U, 4U, 8U, 16U, 32U}) {
+        const uint32_t keysPerShard = keys / (cores / batch);
+        for (uint32_t rows : {1U, 4U}) {
+            const auto s = Uniform(batch, rows, keys);
+            auto cfg = MakeConfig(s, 32, 1, topk, cores, Q4Mode::ParallelRows);
+            for (uint32_t multiplier : {0U, 2U, kDefaultStripeTopkMultiplier, 32U}) {
+                cfg.stripeTopkMultiplier = multiplier;
+                const auto plans = Verify(s, cfg, count);
+                CHECK(plans.front().tier == (keysPerShard <= multiplier * topk ? Tier::ScoreStripe : Tier::LongDecode));
+            }
+        }
+    }
+    // Raising the cost threshold must preserve eligibility and workspace constraints.
+    for (const auto& s : {Uniform(1, 1, 8192), Uniform(1, 5, keys), Uniform(cores + 1, 1, keys)}) {
+        auto cfg = MakeConfig(s, 32, 1, topk, cores, Q4Mode::ParallelRows);
+        cfg.stripeTopkMultiplier = 32;
+        CHECK(Verify(s, cfg, count).front().tier == Tier::LongDecode);
+    }
+    const auto s = Uniform(1, 1, keys);
+    auto cfg = MakeConfig(s, 64, 1, topk, cores, Q4Mode::ParallelRows);
+    cfg.stripeTopkMultiplier = 32;
+    CHECK(Verify(s, cfg, count).front().tier == Tier::LongDecode);
+}
+
 void CheckExtendedCases(RunCounts& count)
 {
     // Sweep every batch size, rotating query span, head count, KV length
@@ -737,6 +764,7 @@ int main()
         CheckWideWorkspace();
         CheckSequenceAccessor();
         CheckDecodeCases(count);
+        CheckStripeCutoffs(count);
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "
                   << count.ldCases << " LongDecode), " << count.tiles << " reference tiles\n";

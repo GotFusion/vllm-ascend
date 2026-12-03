@@ -18,6 +18,7 @@ constexpr uint32_t kStripeKeys = 16 * kS2Base;
 constexpr uint32_t kMaxCubes = 64;
 constexpr uint32_t kMaxBatch = 128;
 constexpr uint32_t kMaxDecodeRows = 14;
+constexpr uint32_t kDefaultStripeTopkMultiplier = 4;
 
 enum class Tier { ScoreStripe, LongDecode };
 enum class Q4Mode { ParallelRows, RetainFour };
@@ -25,6 +26,7 @@ enum class Q4Mode { ParallelRows, RetainFour };
 struct Config {
     uint32_t batch, rows, gSize, topk, aicNum, cmpRatio;
     Q4Mode q4Mode = Q4Mode::ParallelRows;
+    uint32_t stripeTopkMultiplier = kDefaultStripeTopkMultiplier;
 };
 
 // Instantiate Pointer with const int32_t* on the host or const __gm__ int32_t*
@@ -233,7 +235,7 @@ AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
     for (uint32_t i = 0; i < w.stripeCount; ++i) {
         const auto& s = w.stripes[i];
         const uint64_t longest = Min(uint64_t(s.keys), uint64_t(CeilDiv(s.maxShards, s.shards)) * kStripeKeys);
-        if (longest > uint64_t(4) * c.topk) {
+        if (longest > uint64_t(c.stripeTopkMultiplier) * c.topk) {
             return false;
         }
     }

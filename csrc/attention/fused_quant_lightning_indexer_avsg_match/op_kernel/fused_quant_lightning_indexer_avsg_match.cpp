@@ -35,6 +35,15 @@ constexpr bool FORCE_GM = false;
 constexpr bool RETAIN_FOUR = false;
 #endif
 
+// Calibrate the longest eligible score stripe without changing the Torch ABI or handoff policy.
+#if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
+static_assert(AVSG_TEST_STRIPE_TOPK_MULTIPLIER >= 0 && AVSG_TEST_STRIPE_TOPK_MULTIPLIER <= 32,
+              "test stripe multiplier must be between 0 (LongDecode) and 32");
+constexpr uint32_t STRIPE_TOPK_MULTIPLIER = AVSG_TEST_STRIPE_TOPK_MULTIPLIER;
+#else
+constexpr uint32_t STRIPE_TOPK_MULTIPLIER = avsg_v2::kDefaultStripeTopkMultiplier;
+#endif
+
 // All MIX participants inspect the same lengths before their first handshake.
 // Match accepts only full causal top-k rows until it can mask invalid IDs.
 __aicore__ inline bool ValidDecodeLengths(const Lengths& lengths, const QLIV2TilingData& shape)
@@ -111,7 +120,8 @@ __aicore__ inline void RunQuantized(
                           reinterpret_cast<const __gm__ int32_t*>(keyResidual)};
     const avsg_v2::Config config{shape.bSize, shape.tSize, shape.gSize, shape.sparseCount, shape.usedCoreNum,
                                  shape.cmpRatio, RETAIN_FOUR ? avsg_v2::Q4Mode::RetainFour
-                                                            : avsg_v2::Q4Mode::ParallelRows};
+                                                            : avsg_v2::Q4Mode::ParallelRows,
+                                 STRIPE_TOPK_MULTIPLIER};
     avsg_v2::CorePlan plan;
     LocalRequests local;
     if (!ValidDecodeLengths(lengths, shape) ||
