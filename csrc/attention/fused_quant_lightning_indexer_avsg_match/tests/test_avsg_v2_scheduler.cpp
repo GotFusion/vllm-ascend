@@ -111,7 +111,8 @@ auto Fields(const Workspace& w)
 auto ReductionFields(const CorePlan& p)
 {
     const auto& r = p.reduction;
-    return std::tie(r.enabled, r.batch, r.firstRow, r.rowCount, r.matchAiv, r.retainedRows);
+    return std::tie(r.enabled, r.batch, r.firstRow, r.rowCount, r.matchAiv, r.retainedRows, r.scoreBase,
+                    r.scoreStride);
 }
 
 void CheckProducerAgreement(const CorePlan& aic, const CorePlan& aiv)
@@ -288,6 +289,7 @@ void CheckCompressionBoundaries()
 void CheckScoreStripes(const Shape& input, const std::vector<CorePlan>& aivs)
 {
     std::vector<SlotRange> writes;
+    std::vector<std::vector<SlotRange>> rowWrites(input.prefix.back());
     const auto& ws = aivs.front().workspace;
     CHECK(ws.ldElements == 0);
     std::vector<uint64_t> bases(input.keys.size());
@@ -323,9 +325,30 @@ void CheckScoreStripes(const Shape& input, const std::vector<CorePlan>& aivs)
             const uint32_t physicalRow = lane * (ws.s1BaseSize / 2) + row % laneRows;
             const uint64_t begin = s.scoreOffset + uint64_t(physicalRow) * s.scoreStride;
             writes.emplace_back(begin, begin + dmaEnd - s.firstKey);
+            rowWrites[input.prefix[s.batch] + row].push_back(writes.back());
         }
     }
     CheckDisjoint(writes, ws.scoreElements);
+    for (const auto& p : aivs) {
+        const auto& reduce = p.reduction;
+        if (!reduce.enabled) {
+            continue;
+        }
+        CHECK(reduce.scoreBase == bases.at(reduce.batch));
+        CHECK(reduce.scoreStride == uint32_t((input.keys.at(reduce.batch) + 127) / 128 * 128));
+        for (uint32_t row = reduce.firstRow; row < reduce.firstRow + reduce.rowCount; ++row) {
+            auto& segments = rowWrites.at(input.prefix[reduce.batch] + row);
+            std::sort(segments.begin(), segments.end());
+            const auto slot = ScoreRowSlot(row, input.used[reduce.batch], ws.s1BaseSize);
+            const uint64_t rowStart = reduce.scoreBase + uint64_t(slot) * reduce.scoreStride;
+            uint64_t nextRead = rowStart;
+            for (const auto& segment : segments) {
+                CHECK(segment.first == nextRead);
+                nextRead = segment.second;
+            }
+            CHECK(nextRead == rowStart + reduce.scoreStride);
+        }
+    }
 }
 
 void IndexProducerSlots(std::vector<Group>& groups, const std::vector<uint32_t>& cubeOwner,
@@ -552,8 +575,14 @@ void CheckDecodeCases(RunCounts& count)
     strided.Add(4, 2, 16385);
     strided.Add(1, 0, 131072);
     strided.Add(7, 3, 32769);
-    CHECK(Verify(strided, MakeConfig(strided, 32, 1, 2048, 32, Q4Mode::ParallelRows), count).front().tier ==
-          Tier::ScoreStripe);
+    strided.Add(4, 4, 16401);
+    for (const auto mode : {Q4Mode::ParallelRows, Q4Mode::RetainFour}) {
+        const auto plans = Verify(strided, MakeConfig(strided, 32, 1, 2048, 32, mode), count);
+        CHECK(plans.front().tier == Tier::ScoreStripe);
+        CHECK(std::any_of(plans.begin(), plans.end(), [](const CorePlan& core) {
+            return core.split.isCoreEnable && core.reduction.enabled && core.stripe.batch != core.reduction.batch;
+        }));
+    }
 }
 
 void CheckExtendedCases(RunCounts& count)

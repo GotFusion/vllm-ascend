@@ -42,6 +42,7 @@ struct SequenceLengths {
 // (ops-transformer@9bbc6210, lightning_indexer_v2_base_arch35.h).
 struct SplitCoreInfo {
     uint32_t s2Start = 0, s2End = 0, bN2Start = 0, bN2End = 0, gS1Start = 0, gS1End = 0;
+    // FP8 Preload derives per-tile isNeedLD from the clipped S2 loop range.
     bool isLD = false, isCoreEnable = false;
 };
 struct LdSplitCoreInfo {
@@ -53,7 +54,7 @@ struct LdSplitCoreInfo {
 
 struct StripePlan {
     uint32_t batch = 0, firstKey = 0, endKey = 0, firstCube = 0, cubeCount = 0;
-    uint64_t scoreOffset = 0; // element offset of stripe start in the first row
+    uint64_t scoreOffset = 0; // at firstKey; add (s2Idx - split.s2Start) * kS2Base for each tile
     uint32_t scoreStride = 0; // elements between rows; endKey excludes padded stores
 };
 struct Workspace {
@@ -68,6 +69,8 @@ struct MatchPlan {
 struct ReductionPlan {
     bool enabled = false;
     uint32_t batch = 0, firstRow = 0, rowCount = 0, matchAiv = 0, retainedRows = 0;
+    uint64_t scoreBase = 0;   // Stripe reducer's own request, key 0 of the first physical score row
+    uint32_t scoreStride = 0; // physical score-row stride in FP8 score (uint16_t) elements
 };
 struct CorePlan {
     Tier tier = Tier::LongDecode;
@@ -101,6 +104,14 @@ struct CorePlan {
         fd.indiceOutCoreOffset = ld.indiceOutCoreOffset;
     }
 };
+
+// ProcessVec1 writes the odd AIV at half the physical M tile even when the
+// query tail is short (e.g. two active rows use physical slots 0 and 2).
+AVSG_SCHED_INLINE uint32_t ScoreRowSlot(uint32_t rowInTile, uint32_t tileRows, uint32_t s1BaseSize)
+{
+    const uint32_t evenRows = (tileRows + 1) / 2;
+    return rowInTile < evenRows ? rowInTile : s1BaseSize / 2 + rowInTile - evenRows;
+}
 
 AVSG_SCHED_INLINE uint32_t VisibleKeys(uint32_t usedQ, uint32_t usedK, uint32_t residual, uint32_t ratio, uint32_t row)
 {
@@ -267,6 +278,10 @@ AVSG_SCHED_INLINE void StripeSchedule(const Config& c, const Work& w, uint32_t c
             match.matchAiv = nextAiv;
             match.retainedRows = (s.rows == 1 || retainFour) ? s.rows : 0;
             ReduceRows(p, aiv, nextAiv, workers, b, 0, s.rows, match);
+            if (aiv >= nextAiv && aiv - nextAiv < workers) {
+                p.reduction.scoreBase = p.workspace.scoreElements;
+                p.reduction.scoreStride = stride;
+            }
             p.workspace.scoreElements += uint64_t(p.workspace.s1BaseSize) * stride;
             firstCube += s.shards;
             nextAiv += workers;
