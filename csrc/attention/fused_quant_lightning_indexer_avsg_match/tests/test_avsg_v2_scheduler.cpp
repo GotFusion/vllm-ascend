@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Build with: c++ -std=c++17 -O2 test_avsg_v2_scheduler.cpp -o /tmp/test_avsg_v2_scheduler
+#include "../op_host/avsg_fused_contract.h"
 #include "../op_kernel/avsg_decode_inputs.h"
 #include "../op_kernel/avsg_v2_scheduler.h"
 
@@ -534,6 +535,35 @@ std::vector<CorePlan> Verify(const Shape& s, const Config& cfg, RunCounts& count
     }
 }
 
+void CheckHotCacheShapes(RunCounts& count)
+{
+    struct Case {
+        uint32_t batch, queries, keys, capacity;
+    };
+    const Case shapes[] = {{1, 1, 65536, 2048}, {8, 1, 65536, 2048},
+                           {8, 2, 65536, 4096}, {4, 4, 131072, 16384}};
+    for (const auto& c : shapes) {
+        CHECK(avsg_match::SupportedDecodeShape(c.batch * c.queries, c.batch, c.capacity / avsg_match::kPage));
+        for (auto mode : {avsg_match::kFp8, avsg_match::kMxFp8, avsg_match::kMxFp4}) {
+            const auto ub = avsg_match::k950UsableUbBytes;
+            CHECK(avsg_match::ModeUbBudget(ub, c.keys / avsg_match::kPage, c.capacity, c.queries, mode).Fits(ub));
+        }
+        const auto s = Uniform(c.batch, c.queries, c.keys);
+        const auto plans = Verify(s, MakeConfig(s, 32, 1, 2048, 32, Q4Mode::ParallelRows), count);
+        if (c.queries > 1) {
+            for (const auto& plan : plans) {
+                CHECK(plan.reduction.retainedRows == 0);
+            }
+        }
+    }
+    CHECK(!avsg_match::SupportedDecodeShape(16, 8, 16)); // Two disjoint top-k rows cannot fit in 2K.
+    CHECK(!avsg_match::SupportedDecodeShape(15, 8, 32)); // No uniform per-request Q.
+    CHECK(!avsg_match::SupportedDecodeShape(1, 1, 48));  // Non-power-of-two hash table.
+    CHECK(avsg_match::MatchUbBytes(1024, 16384, 4) == 238176);
+    CHECK(avsg_match::MatchUbBytes(4960, 16384, 4) <= avsg_match::k950UsableUbBytes);
+    CHECK(avsg_match::MatchUbBytes(4961, 16384, 4) > avsg_match::k950UsableUbBytes);
+}
+
 void CheckDecodeCases(RunCounts& count)
 {
     for (uint32_t batch = 1; batch <= 8; ++batch) {
@@ -644,6 +674,28 @@ void CheckStripeShardAllocation()
     padded.Add(2, 1, 65536);
     padded.Add(1, 1, 65536);
     check(padded, 7, {3, 2, 2}); // Physical query spans and inactive requests do not add work.
+}
+
+void CheckHead64Handoff()
+{
+    using namespace avsg_match;
+    constexpr auto budget = DecodeUbBudget(k950UsableUbBytes, 1024, 8192, 4, sizeof(float), false, 64);
+    static_assert(budget.Fits(k950UsableUbBytes));
+    static_assert(budget.li + RowReservation(1) > k950UsableUbBytes);
+    for (const auto q : {1U, 4U}) {
+        const auto shape = Uniform(8, q, 65536);
+        for (const auto cubes : {8U, 32U}) {
+            const auto cfg = MakeConfig(shape, 64, 1, kTopK, cubes, Q4Mode::RetainFour);
+            std::vector<MatchPlan> matches;
+            const auto plans = SimulateCores(shape, cfg, matches);
+            for (const auto& match : matches) {
+                CHECK(match.retainedRows == 0);
+            }
+            for (const auto& plan : plans) {
+                CHECK(plan.reduction.retainedRows == 0);
+            }
+        }
+    }
 }
 
 void CheckQuantizedStripePolicy(RunCounts& count)
@@ -903,9 +955,11 @@ int main()
         CheckInvalidInputs();
         CheckWideWorkspace();
         CheckSequenceAccessor();
+        CheckHotCacheShapes(count);
         CheckDecodeCases(count);
         CheckStripeCutoffs(count);
         CheckStripeShardAllocation();
+        CheckHead64Handoff();
         CheckQuantizedStripePolicy(count);
         CheckDecodeCacheHints();
         CheckExtendedCases(count);

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Check fused FP8 LI V2 against the official CANN indexer and replay AVSG on non-identity page tables.
+"""Check fused quantized LI V2 against the official CANN indexer and replay AVSG on non-identity page tables.
 
 Running this module directly on an idle 950 records eager NPU event timings for all six hot-cache cases.
 """
@@ -28,6 +28,16 @@ MXFP4 = 5
 E8M0_BIAS = 127
 QUANT_MODES = [pytest.param(FP8, id="fp8"), pytest.param(MXFP4, id="mxfp4"), pytest.param(MXFP8, id="mxfp8")]
 CASES = [(1, 1, 4096), (8, 1, 4096), (1, 1, 8192), (8, 1, 8192), (1, 4, 8192), (8, 4, 8192)]
+EXTENDED_CASES = [
+    pytest.param(1, 1, 2048, 65536, 32, id="real_2k_b1_q1"),
+    pytest.param(8, 1, 2048, 65536, 32, id="real_2k_b8_q1"),
+    pytest.param(8, 2, 4096, 65536, 32, id="real_mtp1_4k_b8_q2"),
+    pytest.param(4, 4, 16384, 131072, 32, id="real_128k_16k_b4_q4"),
+    pytest.param(8, 1, 4096, 65536, 64, id="real_dsv32_4k_b8_q1"),
+    pytest.param(8, 4, 8192, 65536, 64, id="real_dsv32_8k_b8_q4"),
+    pytest.param(32, 4, 8192, 65536, 64, id="real_dsv32_8k_b32_q4"),
+    pytest.param(4, 4, 8192, 131072, 64, id="real_dsv32_128k_8k_b4_q4"),
+]
 
 pytestmark = [
     pytest.mark.skipif(not is_950(), reason="FP8 LI + AVSG KVMatch requires Ascend 950"),
@@ -63,11 +73,12 @@ def scale_data(shape, mode, generator):
 
 
 class Case:
-    def __init__(self, batch, lanes, capacity, length, steps, *, key_lengths=None, quant_mode=FP8):
+    def __init__(self, batch, lanes, capacity, length, steps, *, key_lengths=None, quant_mode=FP8, heads=HEADS):
         self.batch = batch
         self.lanes = lanes
         self.capacity = capacity
         self.length = length
+        self.heads = heads
         self.quant_mode = quant_mode
         self.fused = load_fused()
         generator = torch.Generator().manual_seed(1024)
@@ -92,7 +103,7 @@ class Case:
             key_scale[self.full_pages[b, tail // PAGE].long(), tail % PAGE, :] = tail_scale
         scale_dtype = torch.float32 if quant_mode == FP8 else torch.float8_e8m0fnu
         self.key_scale = key_scale.view(scale_dtype).npu()
-        shape = (batch * lanes, HEADS)
+        shape = (batch * lanes, heads)
         self.query_scale = scale_data(shape, quant_mode, generator).view(scale_dtype).npu()
         self.weights = (0.5 + torch.rand(shape, generator=generator)).npu()
         self.queries = [quant_data((*shape, DIM), quant_mode, generator).npu() for _ in range(steps)]
@@ -127,7 +138,14 @@ class Case:
             cmp_ratio=1,
         )
         metadata = ops.quant_lightning_indexer_metadata(
-            HEADS, 1, DIM, TOPK, self.quant_mode, batch_size=self.batch, max_seqlen_k=max(self.key_lengths), **common
+            self.heads,
+            1,
+            DIM,
+            TOPK,
+            self.quant_mode,
+            batch_size=self.batch,
+            max_seqlen_k=max(self.key_lengths),
+            **common,
         )
         indices, _ = ops.quant_lightning_indexer(
             query,
@@ -150,7 +168,7 @@ class Case:
         )
 
 
-def check_step(case, query, memory, match_state=None):
+def check_step(case, query, memory, match_state=None, *, expect_tail=True):
     ids = case.reference(query)
     ordered = ids.cpu()
     expected = ordered.long().reshape(case.batch, case.lanes, TOPK)
@@ -206,7 +224,7 @@ def check_step(case, query, memory, match_state=None):
         valid = tokens != TOKEN_MASK
         last_committed = case.key_lengths[b] - case.lanes
         assert (tokens[valid] <= last_committed).all()
-        if case.lanes > 1:
+        if expect_tail and case.lanes > 1:
             assert (expected[b] > last_committed).any()
         torch.testing.assert_close(memory[hot[valid]], physical_rows(case.full_pages[b], tokens[valid]))
         memory[hot[~valid]] = -1
@@ -224,6 +242,76 @@ def test_persistent_match(batch, lanes, capacity, quant_mode):
     for step in (0, 0, 1, 2, 0):
         hits = check_step(case, case.queries[step], memory, match_state)
     assert (hits > 0).all()
+
+
+@pytest.mark.parametrize(("batch", "lanes", "capacity", "length", "heads"), EXTENDED_CASES)
+@pytest.mark.parametrize("quant_mode", QUANT_MODES)
+def test_extended_decode_shapes(batch, lanes, capacity, length, heads, quant_mode):
+    case = Case(batch, lanes, capacity, length, steps=2, quant_mode=quant_mode, heads=heads)
+    memory = torch.full((batch * capacity,), -1, dtype=torch.long)
+    # The original Match at 42eb92c overflows its UB for the 16K/128K/Q4 case.
+    # check_step always compares the official LI output, CPU state and physical copy replay.
+    match_state = None
+    if capacity != 16384:
+        if not hasattr(torch.ops.custom, "npu_avsg_match"):
+            import_module("custom_ops")
+        match_state = case.status.clone()
+    for step in (0, 0, 1, 0):
+        check_step(case, case.queries[step], memory, match_state)
+
+
+def install_topk_groups(case, starts):
+    # A query selects exactly TOPK positive keys via one feature. Use even feature
+    # indices so MXFP4's E2M1 +1 occupies the low nibble in its packed byte.
+    packed = case.quant_mode == MXFP4
+    one = 2 if packed else int(torch.tensor(1.0).to(torch.float8_e4m3fn).view(torch.uint8))
+    key = torch.zeros(case.key.shape, dtype=torch.uint8)
+    for group, start in enumerate(starts):
+        ids = torch.arange(start, start + TOPK)
+        key[case.full_pages[:, ids // PAGE].long(), ids % PAGE, 0, group if packed else 2 * group] = one
+    case.key = key.view(case.key.dtype).npu()
+    for scale in (case.key_scale, case.query_scale):
+        if case.quant_mode == FP8:
+            scale.fill_(1)
+        else:
+            scale.view(torch.uint8).fill_(E8M0_BIAS)
+
+    def query_for(lane_groups):
+        query = torch.zeros((case.batch, case.lanes, case.heads, key.size(-1)), dtype=torch.uint8)
+        for lane, group in enumerate(lane_groups):
+            query[:, lane, :, group if packed else 2 * group] = one
+        return query.flatten(0, 1).view(case.key.dtype).npu()
+
+    return query_for
+
+
+@pytest.mark.parametrize("batch", [1, 8])
+@pytest.mark.parametrize("quant_mode", QUANT_MODES)
+def test_full_2k_residency(batch, quant_mode):
+    case = Case(batch, 1, TOPK, length=65536, steps=0, quant_mode=quant_mode)
+    query_for = install_topk_groups(case, (0, TOPK // 2))
+    memory = torch.full((batch * TOPK,), -1, dtype=torch.long)
+    first, second = query_for((0,)), query_for((1,))
+    for query, expected_hits in ((first, 0), (first, TOPK), (second, TOPK // 2)):
+        hits = check_step(case, query, memory)
+        assert (hits == expected_hits).all()
+
+
+@pytest.mark.parametrize("quant_mode", QUANT_MODES)
+def test_two_rows_protect_hits_before_eviction(quant_mode):
+    case = Case(8, 2, 2 * TOPK, length=65536, steps=0, quant_mode=quant_mode)
+    query_for = install_topk_groups(case, (0, TOPK, 2 * TOPK))
+    memory = torch.full((case.batch * case.capacity,), -1, dtype=torch.long)
+    # Both cold rows select the same tokens: the second row reuses the first row's inserts.
+    hits = check_step(case, query_for((0, 0)), memory, expect_tail=False)
+    assert (hits == TOPK).all()
+    case.status.fill_(-1)
+    memory.fill_(-1)
+    # With the pool filled by disjoint rows, the later row's old tokens must survive
+    # a whole row of new misses in the earlier lane.
+    for groups, expected_hits in (((0, 1), 0), ((0, 1), 2 * TOPK), ((2, 1), TOPK)):
+        hits = check_step(case, query_for(groups), memory, expect_tail=False)
+        assert (hits == expected_hits).all()
 
 
 @pytest.mark.parametrize("capacity", [4096, 8192])

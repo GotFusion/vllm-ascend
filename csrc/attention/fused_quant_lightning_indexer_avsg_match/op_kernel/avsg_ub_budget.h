@@ -27,11 +27,15 @@ AVSG_UB_CONSTEXPR uint64_t RowReservation(uint64_t retainedRows)
     return retainedRows == 0 ? 0 : retainedRows * kTopK * sizeof(int32_t) + kUbBlock;
 }
 
-// InitVectorScratch, H=32, M=4 rows, two Vector lanes, score tile N=128.
-AVSG_UB_CONSTEXPR uint64_t VectorScratchBytes(uint64_t qkBytes, bool cubeScales)
+// An H64 FP8 score tile leaves less UB than one retained row.
+// Keep the upstream sorting window and exchange H64 indices through GM.
+AVSG_UB_CONSTEXPR bool MayRetainRows(uint64_t heads) { return heads < 64; }
+
+// InitVectorScratch, M=4 query rows, two Vector lanes, score tile N=128.
+AVSG_UB_CONSTEXPR uint64_t VectorScratchBytes(uint64_t qkBytes, bool cubeScales, uint64_t heads)
 {
     constexpr uint64_t tile = 128, laneRows = 2, bankStride = 512, trunk = 16 * 1024;
-    const uint64_t fixpipe = 2 * laneRows * 32 * tile * qkBytes;
+    const uint64_t fixpipe = 2 * laneRows * heads * tile * qkBytes;
     constexpr uint64_t aivWeights = 2 * 2 * laneRows * bankStride;
     const uint64_t aivScales = cubeScales ? 0 : 2 * tile * 16 * sizeof(float) + 2 * laneRows * bankStride;
     constexpr uint64_t vecScores = 2 * laneRows * tile * sizeof(uint16_t);
@@ -83,10 +87,11 @@ struct UbBudget {
 };
 
 AVSG_UB_CONSTEXPR UbBudget DecodeUbBudget(uint64_t usable, uint64_t fullPages, uint64_t capacity, uint64_t queries,
-                                           uint64_t qkBytes, bool cubeScales)
+                                           uint64_t qkBytes, bool cubeScales, uint64_t heads = 32)
 {
-    return {VectorScratchBytes(qkBytes, cubeScales) + RowReservation(queries),
-            Larger(LdPeakBytes(usable, 0), LdPeakBytes(usable, queries)),
+    const uint64_t retained = MayRetainRows(heads) ? queries : 0;
+    return {VectorScratchBytes(qkBytes, cubeScales, heads) + RowReservation(retained),
+            Larger(LdPeakBytes(usable, 0), LdPeakBytes(usable, retained)),
             MatchUbBytes(fullPages, capacity, queries)};
 }
 } // namespace avsg_match

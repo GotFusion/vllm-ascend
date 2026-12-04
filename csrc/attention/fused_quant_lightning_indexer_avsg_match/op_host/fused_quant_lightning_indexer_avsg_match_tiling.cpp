@@ -107,14 +107,10 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const int64_t pages = shape(Key).GetDim(0);
     const int64_t fullPages = shape(FullTable).GetDim(1);
     const int64_t hotPages = shape(HotTable).GetDim(1);
-    OP_CHECK_IF(batch <= 0 || batch > kMaxBatch || rows <= 0 || rows > INT32_MAX || rows % batch != 0 ||
-                    (rows / batch != 1 && rows / batch != 4),
-                OP_LOGE(context->GetNodeName(), "Expected one or four query rows per request."), return ge::GRAPH_FAILED);
-    const int64_t queries = rows / batch;
-    OP_CHECK_IF((hotPages != kSmallCache / kPage && hotPages != kLargeCache / kPage) ||
-                    (queries == 4 && hotPages != kLargeCache / kPage),
-                OP_LOGE(context->GetNodeName(), "Expected a 4K or 8K cache; four queries require 8K slots."),
+    OP_CHECK_IF(batch <= 0 || batch > kMaxBatch || !SupportedDecodeShape(rows, batch, hotPages),
+                OP_LOGE(context->GetNodeName(), "Expected Q1 with 2K/4K/8K slots, Q2 with 4K, or Q4 with 8K/16K."),
                 return ge::GRAPH_FAILED);
+    const int64_t queries = rows / batch;
     const int64_t capacity = hotPages * kPage;
     const int64_t minPages = (kTopK + queries - 1 + kPage - 1) / kPage;
     OP_CHECK_IF(pages <= 0 || pages > (static_cast<int64_t>(INT32_MAX) + 1) / kPage ||
@@ -122,10 +118,12 @@ ge::graphStatus Tile(gert::TilingContext* context)
                 OP_LOGE(context->GetNodeName(), "Invalid page counts for the causal top-k and AVSG address range."),
                 return ge::GRAPH_FAILED);
 
-    const gert::Shape rowHeads({rows, kHeads});
-    const auto qScale = mx ? gert::Shape({rows, kHeads, kMxScalePairs, kPackedElements}) : rowHeads;
+    const auto heads = shape(Query).GetDim(1);
+    const gert::Shape rowHeads({rows, heads});
+    const auto qScale = mx ? gert::Shape({rows, heads, kMxScalePairs, kPackedElements}) : rowHeads;
     const auto kScale = mx ? gert::Shape({pages, kPage, 1, kMxScalePairs, kPackedElements}) : gert::Shape({pages, kPage, 1});
-    OP_CHECK_IF(shape(Query) != gert::Shape({rows, kHeads, kDim}) || shape(Key) != gert::Shape({pages, kPage, 1, kDim}) ||
+    OP_CHECK_IF(!SupportedHeads(heads) || shape(Query) != gert::Shape({rows, heads, kDim}) ||
+                    shape(Key) != gert::Shape({pages, kPage, 1, kDim}) ||
                     shape(Weights) != rowHeads || shape(QueryScale) != qScale ||
                     shape(KeyScale) != kScale ||
                     queryBoundaryCount != batch + 1 ||
@@ -184,7 +182,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const uint32_t vectorCores = blocks * kVectorsPerCube;
     uint64_t ub = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
-    const auto budget = ModeUbBudget(ub, fullPages, capacity, queries, *quantMode);
+    const auto budget = ModeUbBudget(ub, fullPages, capacity, queries, *quantMode, heads);
     OP_CHECK_IF(ub > UINT32_MAX || ub % kUbBlock != 0 || !budget.Fits(ub),
                 OP_LOGE(context->GetNodeName(),
                         "Per-core UB bytes: available=%llu LI=%llu LD=%llu Match=%llu.",
@@ -197,7 +195,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     tile.set_bSize(batch);
     tile.set_tSize(rows);
     tile.set_n2Size(1);
-    tile.set_gSize(kHeads);
+    tile.set_gSize(heads);
     tile.set_s1Size(queries);
     tile.set_s2Size(maxLength);
     tile.set_sparseCount(kTopK);

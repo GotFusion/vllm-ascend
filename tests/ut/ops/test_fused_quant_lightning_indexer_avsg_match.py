@@ -45,14 +45,13 @@ def prepare_outputs(tmp_path_factory):
     return torch.ops.avsg_meta_ut.npu_fused_quant_lightning_indexer_avsg_match
 
 
-def meta_inputs(batch=1, queries=1, capacity=4096, device="meta"):
+def meta_inputs(batch=1, queries=1, capacity=4096, device="meta", *, pages=512, heads=32):
     rows = batch * queries
-    pages = 512
     shapes = [
-        (rows, 32, 128),
+        (rows, heads, 128),
         (pages * batch, 128, 1, 128),
-        (rows, 32),
-        (rows, 32),
+        (rows, heads),
+        (rows, heads),
         (pages * batch, 128, 1),
         (batch + 1,),
         (batch,),
@@ -99,9 +98,10 @@ def test_avsg_rejects_malformed_tensors(prepare_outputs, index, change, message)
         prepare_outputs(*inputs)
 
 
-def test_avsg_rejects_four_queries_in_4k(prepare_outputs):
-    with pytest.raises(RuntimeError, match="Q=4 with 8K"):
-        prepare_outputs(*meta_inputs(1, 4, 4096))
+@pytest.mark.parametrize(("queries", "capacity"), [(4, 4096), (2, 2048), (1, 6144)])
+def test_avsg_rejects_unsupported_cache_geometry(prepare_outputs, queries, capacity):
+    with pytest.raises(RuntimeError, match="supported|capacity|hot cache"):
+        prepare_outputs(*meta_inputs(1, queries, capacity))
 
 
 @pytest.mark.parametrize(
@@ -198,17 +198,41 @@ def test_actual_950dt_ub_budget(prepare_outputs, q, li_peak, ld_trunk):
     assert budget(253952, 512, 8192, q, 5)[0] == li_peak - 18432 - 32768
 
 
-def mx_inputs(mode, *, carrier=None, batch=1, queries=1, capacity=8192):
-    inputs = meta_inputs(batch, queries, capacity)
+def mx_inputs(mode, *, carrier=None, batch=1, queries=1, capacity=8192, heads=32, pages=512):
+    inputs = meta_inputs(batch, queries, capacity, heads=heads, pages=pages)
     rows = batch * queries
-    pages = inputs[1].shape[0]
+    physical_pages = inputs[1].shape[0]
     if mode == 5:
         dtype = carrier if carrier is not None else torch.uint8
-        inputs[0] = torch.empty(rows, 32, 64, dtype=dtype, device="meta")
-        inputs[1] = torch.empty(pages, 128, 1, 64, dtype=dtype, device="meta")
-    inputs[3] = torch.empty(rows, 32, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
-    inputs[4] = torch.empty(pages, 128, 1, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
+        inputs[0] = torch.empty(rows, heads, 64, dtype=dtype, device="meta")
+        inputs[1] = torch.empty(physical_pages, 128, 1, 64, dtype=dtype, device="meta")
+    inputs[3] = torch.empty(rows, heads, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
+    inputs[4] = torch.empty(physical_pages, 128, 1, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
     return inputs
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5])
+@pytest.mark.parametrize(
+    ("batch", "queries", "capacity", "heads", "pages"),
+    [
+        (1, 1, 2048, 32, 512),
+        (8, 1, 2048, 32, 512),
+        (8, 2, 4096, 32, 512),
+        (4, 4, 16384, 32, 1024),
+        (8, 1, 4096, 64, 512),
+        (8, 4, 8192, 64, 512),
+        (32, 4, 8192, 64, 512),
+        (4, 4, 8192, 64, 1024),
+    ],
+)
+def test_extended_decode_shapes(prepare_outputs, mode, batch, queries, capacity, heads, pages):
+    if mode == 1:
+        inputs = meta_inputs(batch, queries, capacity, heads=heads, pages=pages)
+    else:
+        inputs = mx_inputs(mode, batch=batch, queries=queries, capacity=capacity, heads=heads, pages=pages)
+    slots, hits, mapping, counts = prepare_outputs(*inputs, mode)
+    assert slots.shape == (batch * queries, 1, 2048)
+    assert hits.shape == (batch,) and mapping.shape == (*slots.shape, 2) and counts.shape == (batch * queries, 1)
 
 
 @pytest.mark.parametrize(("mode", "carrier"), [(3, None), (5, torch.uint8), (5, torch.float4_e2m1fn_x2)])

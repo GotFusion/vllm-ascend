@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "avsg_ub_budget.h"
+
 // The same scalar code runs on the Cube, both Vector lanes, and a host simulator.
 // Device callers supply an accessor for GM lengths; the scheduler never stores a GM pointer.
 #if defined(__CCE_AICORE__)
@@ -495,7 +497,7 @@ struct MatchOwners {
         for (uint32_t b = 0; b < c.batch; ++b) {
             const auto& item = pending[b];
             MatchPlan m{b, item.aiv, item.rows, item.direct};
-            if (requests[item.aiv] > 1 || (item.direct && item.aiv < ldAivs) ||
+            if (!avsg_match::MayRetainRows(c.gSize) || requests[item.aiv] > 1 || (item.direct && item.aiv < ldAivs) ||
                 (item.rows != 0 && lengths.Prefix(b + 1) - lengths.Prefix(b) != item.rows)) {
                 m.retainedRows = 0;
             }

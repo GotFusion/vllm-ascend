@@ -2,9 +2,9 @@
 
 The operator selects 2,048 tokens per query with quantized Lightning Indexer V2 and resolves them to persistent hot KV slots in one mixed Cube/Vector kernel launch. The caller applies the returned copy plan before consuming the slots. The kernel computes its schedule from the query prefix sums and used key lengths on device.
 
-For long decode workloads, Cube groups score contiguous key stripes of a request or produce shard-local top-k candidates for a final merge. The scheduler assigns one Vector core to update all query rows of each request. When that core also owns the final Q=1 row it can pass the selected IDs in its unified buffer (UB). The default Q=4 schedule publishes all four rows to device memory before Match starts. The 4K and 8K hot-cache settings specify resident KV slots per request.
+For long decode workloads, Cube groups score contiguous key stripes of a request or produce shard-local top-k candidates for a final merge. The scheduler assigns one Vector core to update all query rows of each request. When that core also owns the final Q=1 row it can pass the selected IDs in its unified buffer (UB). The default Q=4 schedule publishes all four rows to device memory before Match starts. The hot-cache capacity counts resident KV slots per request.
 
-The matcher probes up to four hash buckets in vector registers and uses the resolved slot for both output and lifetime refresh. With four queries, it protects hits in the three later rows before processing row zero, so eviction cannot invalidate their resident selections. It scans packed records in slot order, preferring empty slots when enough are available, then uses expired slots and ages the table as needed. It writes each physical source and destination directly into the copy plan.
+The matcher probes up to four hash buckets in vector registers and uses the resolved slot for both output and lifetime refresh. For a multi-query request, it protects hits in the later rows before processing row zero, so eviction cannot invalidate their resident selections. It scans packed records in slot order, preferring empty slots when enough are available, then uses expired slots and ages the table as needed. It writes each physical source and destination directly into the copy plan.
 
 ## Torch API
 
@@ -20,11 +20,11 @@ Use tensors on the same device. The key and key scale can be views with spacing 
 
 | Input | Dtype and shape | Meaning |
 |---|---|---|
-| query, key (modes 1, 3) | FP8 E4M3FN `[T,32,128]`, `[pages,128,1,128]` | TND queries and paged index keys |
-| query, key (mode 5) | `torch.float4_e2m1fn_x2` or packed `torch.uint8`, `[T,32,64]` and `[pages,128,1,64]` | Two E2M1 values per byte, the lower nibble is the even feature |
-| weights | FP32 `[T,32]` | Per-query head weights |
-| query_dequant_scale, key_dequant_scale (mode 1) | FP32 `[T,32]`, `[pages,128,1]` | Per-token, per-head scales |
-| query_dequant_scale, key_dequant_scale (modes 3, 5) | `torch.float8_e8m0fnu` `[T,32,2,2]`, `[pages,128,1,2,2]` | One scale per 32 adjacent features. Both storage offsets and the K scale page stride must be even in E8M0 elements |
+| query, key (modes 1, 3) | FP8 E4M3FN `[T,H,128]`, `[pages,128,1,128]` | TND queries and paged index keys |
+| query, key (mode 5) | `torch.float4_e2m1fn_x2` or packed `torch.uint8`, `[T,H,64]` and `[pages,128,1,64]` | Two E2M1 values per byte, the lower nibble is the even feature |
+| weights | FP32 `[T,H]` | Per-query head weights |
+| query_dequant_scale, key_dequant_scale (mode 1) | FP32 `[T,H]`, `[pages,128,1]` | Per-token, per-head scales |
+| query_dequant_scale, key_dequant_scale (modes 3, 5) | `torch.float8_e8m0fnu` `[T,H,2,2]`, `[pages,128,1,2,2]` | One scale per 32 adjacent features. Both storage offsets and the K scale page stride must be even in E8M0 elements |
 | cu_seqlens_q | int32 `[B+1]` | Query boundaries `[0,Q,2Q,…,T]` with `T=B*Q` |
 | seqused_k | int32 `[B]` | Valid key length per request, at least `2048+Q-1` under the causal mask |
 | block_table | int32 `[B,full_pages_per_request]` | Physical source page IDs in the key cache |
@@ -33,7 +33,15 @@ Use tensors on the same device. The key and key scale can be views with spacing 
 
 Choose `quant_mode=1` for FP8 (default), `5` for MXFP4 or `3` for MXFP8. All three use `topk=2048`, `mask_mode=3`, `cmp_ratio=1`, `selection_topk_block_size=1` and `clear_mtp_tail=True`. Leave the optional `seqused_q` and `cmp_residual_k` inputs unset.
 
-For Q=1 use C=4,096 or 8,192 slots per request. For Q=4 use C=8,192 so all four top-k sets fit even when disjoint. Page size is 128. The valid prefix must fit its block table and the 24-bit logical token field. The page IDs for referenced source and destination rows must be valid for the corresponding storage, with physical row addresses representable as int32.
+Use 32 or 64 query heads (H) and 128 tokens per page. The supported pairs of query rows per request (Q) and hot slots per request (C) are listed below. The 64-head path exchanges indices through global memory to leave the Vector scratch space available for scoring.
+
+| Q | Supported C |
+|---:|---|
+| 1 | 2,048, 4,096, 8,192 |
+| 2 | 4,096 |
+| 4 | 8,192, 16,384 |
+
+The valid prefix must fit its block table and the 24-bit logical token field. The page IDs for referenced source and destination rows must be valid for the corresponding storage, with physical row addresses representable as int32.
 
 | Output | Shape, all int32 | Meaning |
 |---|---|---|

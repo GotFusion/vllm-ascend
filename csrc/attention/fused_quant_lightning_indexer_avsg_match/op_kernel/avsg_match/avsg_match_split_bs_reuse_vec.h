@@ -57,10 +57,6 @@ struct TempBufferCursor {
         return TempBufferCursor(buf, remainingBytes);
     }
 
-    // Reuse scratch at the current cursor without advancing it.
-    __aicore__ inline LocalTensor<int32_t>& Current() { return buf; }
-    __aicore__ inline const LocalTensor<int32_t>& Current() const { return buf; }
-
 private:
     __aicore__ inline void Advance(int64_t bytes) {
         // 向上对齐到 int32 边界，保证后续分配地址对齐
@@ -575,7 +571,7 @@ private:
     __aicore__ inline void ProcessMisMatchTopkId(LocalTensor<uint8_t>& mismatchMask, LocalTensor<int32_t>& selTopKIdLocal, LocalTensor<int32_t>& statusLocal, LocalTensor<int32_t>& emptyIdxLocal, LocalTensor<int32_t>& localFullBlkTable, LocalTensor<int32_t>& localSelBlkTable, TempBufferCursor cursor, int64_t bshIdx, uint64_t mismatchNum, int64_t totalNum){
 
         LocalTensor<int32_t> missTopkId = cursor.Alloc<int32_t>(totalNum);
-        LocalTensor<int32_t> missTopkIdx = cursor.Current();
+        LocalTensor<int32_t> missTopkIdx = cursor.Fork().Alloc<int32_t>(totalNum);
         PipeBarrier<PIPE_ALL>();
         AscendC::CreateVecIndex(missTopkId, 0, totalNum);
         PipeBarrier<PIPE_V>();
