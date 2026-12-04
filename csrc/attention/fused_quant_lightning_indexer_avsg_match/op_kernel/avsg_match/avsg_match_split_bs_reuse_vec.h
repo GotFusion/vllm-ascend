@@ -543,7 +543,7 @@ private:
         int32_t maxBlockNum,
         uint64_t count)
     {
-        AscendC::Muls(idxLocal, idxLocal, static_cast<int32_t>(tiling_->selTopKBlockSize), count);
+        // LI produces token row IDs, including when each row represents compressed KV.
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::ShiftRight(blockTableIdx, idxLocal, blockSizeLog2, count);
         AscendC::PipeBarrier<PIPE_V>();

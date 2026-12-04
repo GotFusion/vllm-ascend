@@ -16,7 +16,7 @@ import torch
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import bootstrap_custom_op_env
 
-from .avsg_match_reference import cpu_avsg_match
+from .avsg_match_reference import assert_step_states, cpu_avsg_match
 
 PAGE = 128
 TOPK = 2048
@@ -104,6 +104,7 @@ class Case:
         self.topk = topk
         self.heads = heads
         self.quant_mode = quant_mode
+        self.verified_steps = 0
         self.fused = load_fused()
         generator = torch.Generator().manual_seed(1024)
         pages = batch * ((length + page_size - 1) // page_size)
@@ -192,10 +193,10 @@ class Case:
         )
         return indices
 
-    def expected_match(self, ordered):
+    def expected_match(self, ordered, before=None):
         return cpu_avsg_match(
             ordered,
-            self.status.cpu(),
+            self.status.cpu() if before is None else before,
             self.full_pages,
             self.hot_pages,
             self.bounds,
@@ -207,31 +208,53 @@ class Case:
         )
 
 
-def check_step(case, query, memory, match_state=None, *, expect_tail=True):
+def original_match(case, indices, state, width):
+    if not hasattr(torch.ops.custom, "npu_avsg_match"):
+        import_module("custom_ops")
+    # AVSG mutates its indices. Extra columns contain the reserved invalid token.
+    if width > indices.size(-1):
+        pad = indices.new_full((*indices.shape[:-1], width - indices.size(-1)), -1)
+        indices = torch.cat((indices, pad), dim=-1)
+    hits, mapping, counts = torch.ops.custom.npu_avsg_match(
+        case.hot_table,
+        state,
+        indices,
+        case.full_table,
+        case.k_lens,
+        case.q_prefix[1:],
+        selection_topk_block_size=1,
+        kv_block_size=case.page_size,
+    )
+    return indices.cpu(), hits.cpu(), mapping.cpu(), counts.cpu()
+
+
+def assert_original_outputs(outputs, original):
+    slots, hits, mapping, counts = outputs
+    raw_slots, raw_hits, raw_mapping, raw_counts = original
+    width = slots.size(-1)
+    torch.testing.assert_close(slots, raw_slots[..., :width])
+    assert (raw_slots[..., width:] == -1).all()
+    torch.testing.assert_close(hits, raw_hits)
+    torch.testing.assert_close(counts, raw_counts)
+    valid = torch.arange(width) < counts.unsqueeze(-1)
+    torch.testing.assert_close(mapping[valid], raw_mapping[..., :width, :][valid])
+
+
+def check_step(case, query, memory, match_state=None, *, expect_tail=True, original_width=None):
     ids = case.reference(query)
     ordered = ids.cpu()
     expected = ordered.long().view(-1, case.topk)
-    cpu_reference = case.expected_match(ordered)
+    before = case.status.cpu()
+    cpu_reference = case.expected_match(ordered, before)
     slots, hits, plan, counts = (output.cpu() for output in case.run(query))
+    fused_state = case.status.cpu()
+    raw_state = None
     if match_state is not None:
-        # Original AVSG overwrites IDs with slots and only defines the valid prefix of each copy plan.
-        gold_hits, gold_plan, gold_counts = torch.ops.custom.npu_avsg_match(
-            case.hot_table,
-            match_state,
-            ids,
-            case.full_table,
-            case.k_lens,
-            case.q_prefix[1:],
-            selection_topk_block_size=1,
-            kv_block_size=case.page_size,
-        )
-        torch.testing.assert_close(slots, ids.cpu())
-        torch.testing.assert_close(hits, gold_hits.cpu())
-        torch.testing.assert_close(counts, gold_counts.cpu())
-        valid_pairs = torch.arange(case.topk) < counts.unsqueeze(-1)
-        torch.testing.assert_close(plan[valid_pairs], gold_plan.cpu()[valid_pairs])
-        torch.testing.assert_close(case.status.cpu(), match_state.cpu())
-    for actual, gold in zip((slots, hits, plan, counts, case.status.cpu()), cpu_reference):
+        raw = original_match(case, ids, match_state, case.topk if original_width is None else original_width)
+        assert_original_outputs((slots, hits, plan, counts), raw)
+        raw_state = match_state.cpu()
+    assert_step_states(fused_state, cpu_reference[-1], raw_state, before, case.verified_steps, case.topk)
+    for actual, gold in zip((slots, hits, plan, counts), cpu_reference[:-1]):
         torch.testing.assert_close(actual, gold)
     rows = case.bounds[-1]
     assert slots.shape == (rows, 1, case.topk) and hits.shape == (case.batch,)
@@ -240,7 +263,7 @@ def check_step(case, query, memory, match_state=None, *, expect_tail=True):
     slots = slots.long().view(rows, case.topk)
     plan = plan.long().view(rows, case.topk, 2)
     counts = counts.flatten()
-    status = case.status.cpu().view(case.batch, case.capacity, 2)
+    status = fused_state.view(case.batch, case.capacity, 2)
     active_rows = case.used_q.cpu().tolist() if case.used_q is not None else None
     residuals = case.residual.cpu().tolist() if case.residual is not None else [0] * case.batch
     for b, (start, stop) in enumerate(zip(case.bounds, case.bounds[1:])):
@@ -284,6 +307,7 @@ def check_step(case, query, memory, match_state=None, *, expect_tail=True):
             memory[hot[resident]], physical_rows(case.full_pages[b], tokens[resident], case.page_size)
         )
         memory[hot[~resident]] = -1
+    case.verified_steps += 1
     return hits
 
 
@@ -748,6 +772,8 @@ def test_split_batch_with_empty_padded_and_short_rows(quant_mode):
     ("topk", "lanes", "capacity", "length", "page_size"),
     [
         pytest.param(64, 14, 2048, 4097, 1024, id="k64_q14_p1024"),
+        pytest.param(128, 4, 2048, 65536, 128, id="k128_native_original"),
+        pytest.param(1024, 2, 2048, 65536, 128, id="k1024_native_original"),
         pytest.param(192, 4, 2048, 65536, 128, id="k192_dense_and_striped"),
         pytest.param(320, 2, 2048, 2041, 128, id="k320_q2"),
         pytest.param(1984, 1, 2048, 65536, 128, id="k1984_q1"),
@@ -769,8 +795,11 @@ def test_topk_width_and_query_capacity(quant_mode, topk, lanes, capacity, length
         if not hasattr(torch.ops.custom, "npu_avsg_match"):
             import_module("custom_ops")
         match_state = case.status.clone()
+    # The pinned original ages in whole K-sized chunks. Round only its reference input
+    # width upward to a divisor of C; unchanged valid indices drive both state trajectories.
+    original_width = 1 << (topk - 1).bit_length() if compare_original else None
     for step in (0, 0, 1):
-        check_step(case, case.queries[step], memory, match_state)
+        check_step(case, case.queries[step], memory, match_state, original_width=original_width)
     if lanes == 14:
         # The 15th row fits the 2K cache at K=64, but exceeds the decode row limit.
         outside = Case(1, 15, capacity, length, steps=1, quant_mode=quant_mode, topk=topk, used_q=[14])
@@ -781,6 +810,39 @@ def test_topk_width_and_query_capacity(quant_mode, topk, lanes, capacity, length
         _, hits, _, counts = outside.run(outside.queries[0])
         assert (hits.cpu() == -1).all() and (counts.cpu() == -1).all()
         torch.testing.assert_close(outside.status.cpu(), before)
+
+
+@pytest.mark.parametrize(("topk", "lanes"), [(192, 4), (320, 2), (1984, 1)])
+def test_original_partial_chunk_state(topk, lanes, record_property):
+    # Cold IDs 0..K-1 occupy only the first K slots. Every untouched tail record
+    # should age from ff:ffffff to fe:ffffff, independently of LI tie ordering.
+    capacity = 2048
+    case = Case(1, lanes, capacity, 8192, steps=0, topk=topk)
+    query = install_topk_groups(case, (0,))([0] * lanes)
+    ids = case.reference(query)
+    before = case.status.cpu()
+    cpu = case.expected_match(ids.cpu(), before)
+    original_state = case.status.clone()
+    raw = original_match(case, ids, original_state, topk)
+    outputs = tuple(value.cpu() for value in case.run(query))
+    assert_original_outputs(outputs, raw)
+    for actual, expected in zip(outputs, cpu[:-1]):
+        torch.testing.assert_close(actual, expected)
+    fused = case.status.cpu()
+    assert_step_states(fused, cpu[-1], None, before, 0, topk)
+    tail = capacity - capacity % topk
+    aged_empty = -(1 << 24) - 1
+    assert (cpu[-1][:, 2 * tail :: 2] == aged_empty).all()
+    raw_state = original_state.cpu()
+    if torch.equal(raw_state, cpu[-1]):
+        record_property("original_partial_chunk", "all slots aged")
+    else:
+        # 42eb92c skips precisely the tail word0s. Verify every other word
+        # (including all bucket entries), as well as both values at every differing slot.
+        original_42eb92c = cpu[-1].clone()
+        original_42eb92c[:, 2 * tail :: 2] = -1
+        torch.testing.assert_close(raw_state, original_42eb92c)
+        record_property("original_partial_chunk", f"slots {tail}..{capacity - 1}: raw -1, fused/cpu {aged_empty}")
 
 
 def benchmark():

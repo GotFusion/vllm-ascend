@@ -14,7 +14,6 @@ namespace AvsgMatchNs {
 // These fields are local scalar parameters for the recipes device implementation;
 // no second CANN tiling buffer or kernel dispatch is needed.
 struct AvsgMatchTilingData {
-    static constexpr int64_t selTopKBlockSize = 1;
     static constexpr int64_t headnum = 1;
     int64_t topk;
 

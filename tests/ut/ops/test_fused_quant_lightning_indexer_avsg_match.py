@@ -5,7 +5,7 @@ import pytest
 import torch
 from torch.utils.cpp_extension import load
 
-from tests.e2e.nightly.single_node.ops.singlecard_ops.avsg_match_reference import cpu_avsg_match
+from tests.e2e.nightly.single_node.ops.singlecard_ops.avsg_match_reference import assert_step_states, cpu_avsg_match
 
 
 @pytest.fixture(scope="module")
@@ -478,3 +478,41 @@ def test_cpu_variable_topk_and_invalid_tail(topk):
             torch.testing.assert_close(mapping[0, 0, :length, 0], full[0, keys // page] * page + keys % page)
             torch.testing.assert_close(mapping[0, 0, :length, 1], hot[0, keys // page] * page + keys % page)
         assert (mapping[0, 0, counts.item() :] == -1).all()
+
+
+@pytest.mark.parametrize(("topk", "lanes"), [(192, 4), (320, 2), (1984, 1)])
+def test_cpu_padded_original_replay(topk, lanes):
+    page, capacity, length = 128, 2048, 8192
+    widths = (topk, 1 << (topk - 1).bit_length())
+    full = torch.arange(length // page - 1, -1, -1, dtype=torch.int32).view(1, -1)
+    hot = torch.arange(capacity // page - 1, -1, -1, dtype=torch.int32).view(1, -1)
+    states = [torch.full((1, capacity * 2), -1, dtype=torch.int32) for _ in widths]
+    rng = torch.Generator().manual_seed(17)
+    selections = [
+        torch.stack([torch.randperm(length - lanes, generator=rng)[:topk] for _ in range(lanes)]).int()
+        for _ in range(2)
+    ]
+    for step in (0, 0, 1):
+        evaluations = []
+        for index, width in enumerate(widths):
+            ids = torch.full((lanes, 1, width), -1, dtype=torch.int32)
+            ids[:, 0, :topk] = selections[step]
+            slots, hits, mapping, counts, states[index] = cpu_avsg_match(
+                ids, states[index], full, hot, [0, lanes], [length], page
+            )
+            assert (slots[..., topk:] == -1).all() and (mapping[..., topk:, :] == -1).all()
+            evaluations.append((slots[..., :topk], hits, mapping[..., :topk, :], counts, states[index]))
+        for regular, padded in zip(*evaluations):
+            torch.testing.assert_close(regular, padded)
+
+
+def test_three_way_state_difference_reports_origin_and_coordinates():
+    before = torch.full((2, 8), -1, dtype=torch.int32)
+    cpu, original = before.clone(), before.clone()
+    cpu[1, 6] = -(1 << 24) - 1
+    with pytest.raises(AssertionError) as failure:
+        assert_step_states(cpu.clone(), cpu, original, before, 2, 192)
+    message = str(failure.value)
+    assert "AVSG step 3 (2 prior steps verified)" in message and "request=1 slot=3 word=0" in message
+    assert "fused=-16777217 (0xfeffffff)" in message and "original=-1 (0xffffffff)" in message
+    assert "fused vs cpu=0, original vs cpu=1, fused vs original=1" in message

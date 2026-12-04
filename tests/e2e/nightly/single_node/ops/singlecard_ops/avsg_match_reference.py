@@ -145,3 +145,38 @@ def cpu_avsg_match(
         )
     outputs = slots[:, None], hits, mapping[:, None], counts[:, None], state.reshape(batch, -1)
     return tuple(torch.from_numpy(value) for value in outputs)
+
+
+def assert_step_states(fused, cpu, original, before, verified_steps, topk):
+    """On the first differing word, show all sources and how many prior steps fully matched."""
+
+    def describe(error):
+        sources = {"cpu": cpu, "fused": fused}
+        if original is not None:
+            sources["original"] = original
+        if any(value.shape != cpu.shape for value in sources.values()):
+            return error
+        diffs = {name: value != cpu for name, value in sources.items() if name != "cpu"}
+        different = torch.stack(tuple(diffs.values())).any(dim=0)
+        where = different.nonzero()
+        if not len(where):
+            return error
+        request, offset = where[0].tolist()
+        slot, word = divmod(offset, 2)
+        values = {"before": before, **sources}
+        at_slot = " ".join(
+            f"{name}={int(value[request, offset])} (0x{int(value[request, offset]) & 0xFFFFFFFF:08x})"
+            for name, value in values.items()
+        )
+        counts = ", ".join(f"{name} vs cpu={int(diff.sum())}" for name, diff in diffs.items())
+        if original is not None:
+            counts += f", fused vs original={int((fused != original).sum())}"
+        return (
+            f"AVSG step {verified_steps + 1} ({verified_steps} prior steps verified), topk={topk}, "
+            f"first difference at request={request} slot={slot} word={word}: {at_slot}; "
+            f"differing words: {counts}\n{error}"
+        )
+
+    torch.testing.assert_close(fused, cpu, msg=describe)
+    if original is not None:
+        torch.testing.assert_close(original, cpu, msg=describe)
