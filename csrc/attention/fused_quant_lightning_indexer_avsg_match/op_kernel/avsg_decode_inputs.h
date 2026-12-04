@@ -36,30 +36,40 @@ AVSG_DECODE_INLINE DecodeInputs InspectDecodeInputs(const Lengths& lengths, cons
     constexpr uint32_t emptyAvsgToken = 0x00ffffffU;
     constexpr uint32_t profiledKeys = 64 * 1024;
     constexpr uint32_t profiledBatch16 = 16, profiledBatch32 = 32;
-    constexpr uint32_t pageTokens = 128, keyFeatures = 128;
-    const uint32_t rows = shape.maxSeqlenQ;
-    if (lengths.Prefix(0) != 0 || rows * shape.sparseCount > shape.capacity ||
-        lengths.seqUsedQ != nullptr || lengths.cmpResidualK != nullptr) {
+    constexpr uint32_t profiledPageSize = 128, keyFeatures = 128;
+    if (shape.bSize == 0 || lengths.Prefix(0) != 0 || (shape.cmpRatio != 1 && shape.cmpRatio != 4) ||
+        (lengths.cmpResidualK != nullptr) != (shape.cmpRatio == 4)) {
         return {};
     }
 
     bool disableKeyL2 = kCacheHintOverride >= 0 && (kCacheHintOverride & 1) != 0;
+    const uint32_t rows = shape.tSize / shape.bSize;
     if constexpr (PlainFp8 && kCacheHintOverride < 0) {
         disableKeyL2 = (shape.bSize == profiledBatch16 || shape.bSize == profiledBatch32) && (rows == 1 || rows == 4) &&
-                       shape.keyStride0 == pageTokens * keyFeatures && shape.keyDequantScaleStride0 == pageTokens;
+                       shape.cmpRatio == 1 && shape.gSize == 32 && shape.blockSize == profiledPageSize &&
+                       shape.keyStride0 == profiledPageSize * keyFeatures &&
+                       shape.keyDequantScaleStride0 == profiledPageSize;
     }
-    const uint32_t minKeys = shape.sparseCount + rows - 1;
+    int32_t first = 0;
     for (uint32_t b = 0; b < shape.bSize; ++b) {
+        const int32_t end = lengths.Prefix(b + 1);
+        if (end < first || uint32_t(end) > shape.tSize) {
+            return {};
+        }
+        const uint32_t span = end - first;
+        const uint32_t used = lengths.seqUsedQ ? static_cast<uint32_t>(lengths.UsedQ(b)) : span;
         const uint32_t keys = static_cast<uint32_t>(lengths.UsedK(b));
-        if (lengths.Prefix(b + 1) != int32_t((b + 1) * rows) || keys < minKeys ||
-            keys > shape.s2Size || keys > emptyAvsgToken) {
+        if (used > span || used > shape.maxSeqlenQ || uint64_t(used) * shape.sparseCount > shape.capacity ||
+            keys > shape.s2Size || keys > emptyAvsgToken ||
+            (lengths.cmpResidualK && uint32_t(lengths.Residual(b)) >= shape.cmpRatio)) {
             return {};
         }
         if constexpr (PlainFp8 && kCacheHintOverride < 0) {
-            disableKeyL2 = disableKeyL2 && keys == profiledKeys;
+            disableKeyL2 = disableKeyL2 && keys == profiledKeys && span == rows && used == rows;
         }
+        first = end;
     }
-    return {true, disableKeyL2};
+    return uint32_t(first) == shape.tSize ? DecodeInputs{true, disableKeyL2} : DecodeInputs{};
 }
 
 } // namespace avsg_v2

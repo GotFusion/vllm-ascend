@@ -45,22 +45,52 @@ def prepare_outputs(tmp_path_factory):
     return torch.ops.avsg_meta_ut.npu_fused_quant_lightning_indexer_avsg_match
 
 
-def meta_inputs(batch=1, queries=1, capacity=4096, device="meta", *, pages=512, heads=32):
+def meta_inputs(batch=1, queries=1, capacity=4096, device="meta", *, pages=512, heads=32, page_size=128):
     rows = batch * queries
     shapes = [
         (rows, heads, 128),
-        (pages * batch, 128, 1, 128),
+        (pages * batch, page_size, 1, 128),
         (rows, heads),
         (rows, heads),
-        (pages * batch, 128, 1),
+        (pages * batch, page_size, 1),
         (batch + 1,),
         (batch,),
         (batch, pages),
-        (batch, capacity // 128),
+        (batch, capacity // page_size),
         (batch, 2 * capacity),
     ]
     dtypes = [torch.float8_e4m3fn] * 2 + [torch.float32] * 3 + [torch.int32] * 5
     return [torch.empty(shape, dtype=dtype, device=device) for shape, dtype in zip(shapes, dtypes)]
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5])
+@pytest.mark.parametrize("page_size", [16, 64, 1024], ids=["p16", "p64", "p1024"])
+def test_odd_page_table_width(prepare_outputs, page_size, mode):
+    kwargs = dict(batch=2, queries=2, capacity=4096, pages=2048 // page_size + 1, page_size=page_size)
+    inputs = meta_inputs(**kwargs) if mode == 1 else mx_inputs(mode, **kwargs)
+    assert prepare_outputs(*inputs, mode)[0].shape == (4, 1, 2048)
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5])
+@pytest.mark.parametrize("heads", [16, 24], ids=["h16", "h24"])
+def test_small_query_head_counts(prepare_outputs, mode, heads):
+    kwargs = dict(batch=4, queries=3, capacity=8192, heads=heads)
+    inputs = meta_inputs(**kwargs) if mode == 1 else mx_inputs(mode, **kwargs)
+    assert prepare_outputs(*inputs, mode)[0].shape == (12, 1, 2048)
+
+
+@pytest.mark.parametrize("page_size", [8, 48, 192, 2048])
+def test_reject_nonrepresentable_pages(prepare_outputs, page_size):
+    with pytest.raises(RuntimeError, match="power-of-two P"):
+        prepare_outputs(*meta_inputs(page_size=page_size))
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5])
+def test_small_pages_overflow_match_budget(prepare_outputs, mode):
+    kwargs = dict(batch=4, queries=4, capacity=16384, pages=131072 // 16, page_size=16)
+    inputs = meta_inputs(**kwargs) if mode == 1 else mx_inputs(mode, **kwargs)
+    with pytest.raises(RuntimeError, match="UB budget exceeded"):
+        prepare_outputs(*inputs, mode)
 
 
 @pytest.mark.parametrize("batch", [1, 8])
@@ -86,7 +116,7 @@ def test_avsg_output_contract(prepare_outputs, batch, queries, capacity):
         (4, lambda x: x.squeeze(-1), "key_dequant_scale"),
         (5, lambda x: x.unsqueeze(0), "cu_seqlens_q"),
         (5, lambda x: x[:-1], "cu_seqlens_q"),
-        (7, lambda x: x[:, :1], "full block table"),
+        (7, lambda x: x[:, :0], "full block table"),
         (9, lambda x: x[:, :-1], "status must have shape"),
         (9, lambda x: torch.empty_like(x).repeat_interleave(2, dim=1)[:, ::2], "contiguous"),
     ],
@@ -114,7 +144,6 @@ def test_avsg_rejects_unsupported_cache_geometry(prepare_outputs, queries, capac
         {"cmp_ratio": 4},
         {"selection_topk_block_size": 2},
         {"clear_mtp_tail": False},
-        {"seqused_q": torch.empty(1, dtype=torch.int32, device="meta")},
         {"cmp_residual_k": torch.empty(1, dtype=torch.int32, device="meta")},
     ],
 )
@@ -198,16 +227,16 @@ def test_actual_950dt_ub_budget(prepare_outputs, q, li_peak, ld_trunk):
     assert budget(253952, 512, 8192, q, 5)[0] == li_peak - 18432 - 32768
 
 
-def mx_inputs(mode, *, carrier=None, batch=1, queries=1, capacity=8192, heads=32, pages=512):
-    inputs = meta_inputs(batch, queries, capacity, heads=heads, pages=pages)
+def mx_inputs(mode, *, carrier=None, batch=1, queries=1, capacity=8192, heads=32, pages=512, page_size=128):
+    inputs = meta_inputs(batch, queries, capacity, heads=heads, pages=pages, page_size=page_size)
     rows = batch * queries
     physical_pages = inputs[1].shape[0]
     if mode == 5:
         dtype = carrier if carrier is not None else torch.uint8
         inputs[0] = torch.empty(rows, heads, 64, dtype=dtype, device="meta")
-        inputs[1] = torch.empty(physical_pages, 128, 1, 64, dtype=dtype, device="meta")
+        inputs[1] = torch.empty(physical_pages, page_size, 1, 64, dtype=dtype, device="meta")
     inputs[3] = torch.empty(rows, heads, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
-    inputs[4] = torch.empty(physical_pages, 128, 1, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
+    inputs[4] = torch.empty(physical_pages, page_size, 1, 2, 2, device="meta", dtype=torch.float8_e8m0fnu)
     return inputs
 
 
@@ -323,3 +352,74 @@ def test_cpu_reference_950dt_duplicate_bucket(positions, winner):
     state = after.view(capacity, 2)
     torch.testing.assert_close(state[: len(ids), 0], (8 << 24) | ids)
     assert state[residue * 2039 % capacity, 1].item() == ((int(ids[winner]) * capacity) & 0x7FFFFF) | winner
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5])
+@pytest.mark.parametrize("cmp_ratio", [1, 4])
+def test_optional_decode_lengths(prepare_outputs, mode, cmp_ratio):
+    kwargs = dict(batch=2, queries=5, capacity=8192, heads=64, pages=1)
+    inputs = meta_inputs(**kwargs) if mode == 1 else mx_inputs(mode, **kwargs)
+    used_q = torch.empty(2, dtype=torch.int32, device="meta")
+    residual = used_q.clone() if cmp_ratio == 4 else None
+    slots, hits, mapping, counts = prepare_outputs(
+        *inputs, mode, seqused_q=used_q, cmp_ratio=cmp_ratio, cmp_residual_k=residual
+    )
+    assert slots.shape == (10, 1, 2048) and mapping.shape == (*slots.shape, 2)
+    assert hits.shape == (2,) and counts.shape == (10, 1)
+
+
+@pytest.mark.parametrize("name", ["seqused_q", "cmp_residual_k"])
+@pytest.mark.parametrize("layout", ["dtype", "shape", "device", "stride"])
+def test_reject_invalid_optional_lengths(prepare_outputs, name, layout):
+    invalid = {
+        "dtype": torch.empty(2, dtype=torch.float32, device="meta"),
+        "shape": torch.empty(2, 1, dtype=torch.int32, device="meta"),
+        "device": torch.empty(2, dtype=torch.int32),
+        "stride": torch.empty(4, dtype=torch.int32, device="meta")[::2],
+    }[layout]
+    kwargs = {name: invalid, "cmp_ratio": 4 if name == "cmp_residual_k" else 1}
+    with pytest.raises(RuntimeError, match="optional lengths"):
+        prepare_outputs(*meta_inputs(batch=2), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("remainder", "valid_per_row", "committed"),
+    [(0, (3, 3, 3, 4), 3), (1, (3, 3, 4, 4), 3), (3, (4, 4, 4, 4), 4)],
+)
+def test_cpu_short_compressed_rows_and_padding(remainder, valid_per_row, committed):
+    capacity, page = 8, 4
+    # The first request spans five physical rows, but only four are active.
+    # The second request has zero keys, and the third request is entirely padding.
+    bounds = [0, 5, 7, 9]
+    ids = torch.full((bounds[-1], 1, 4), -1, dtype=torch.int32)
+    for row, valid in enumerate(valid_per_row):
+        ids[row, 0, :valid] = torch.arange(valid, dtype=torch.int32)
+    before = torch.full((3, 2 * capacity), -1, dtype=torch.int32)
+    before[1:, :4] = torch.tensor([0x08000000, 0, 0x08000001, 1])
+    full = torch.tensor([[2], [0], [1]], dtype=torch.int32)
+    hot = torch.tensor([[3, 1], [5, 2], [4, 0]], dtype=torch.int32)
+    args = dict(used_q=[4, 2, 0], cmp_ratio=4, residual=[remainder, 0, 1])
+    slots, hits, mapping, counts, after = cpu_avsg_match(ids, before, full, hot, bounds, [4, 0, 4], page, **args)
+    torch.testing.assert_close(slots, ids)
+    assert hits.tolist() == [sum(valid_per_row) - 4, 0, 0]
+    expected_misses = [valid_per_row[0], *(b - a for a, b in zip(valid_per_row, valid_per_row[1:]))]
+    assert counts.flatten().tolist() == [*expected_misses, 0, 0, 0, 0, 0]
+    valid = mapping[..., 0] >= 0
+    assert mapping[..., 0][valid].tolist() == [8, 9, 10, 11]
+    assert mapping[..., 1][valid].tolist() == [12, 13, 14, 15]
+    assert (mapping[~valid] == -1).all()
+    active_tokens = after[0, ::2] & 0xFFFFFF
+    assert active_tokens[active_tokens != 0xFFFFFF].tolist() == list(range(committed))
+    torch.testing.assert_close(after[1:], before[1:])
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5])
+def test_query_ub_limit_for_16k_cache(prepare_outputs, mode):
+    kwargs = dict(batch=1, capacity=16384, pages=65)
+    inputs = meta_inputs(queries=6, **kwargs) if mode == 1 else mx_inputs(mode, queries=6, **kwargs)
+    assert prepare_outputs(*inputs, mode)[0].shape == (6, 1, 2048)
+    inputs = meta_inputs(queries=8, **kwargs) if mode == 1 else mx_inputs(mode, queries=8, **kwargs)
+    with pytest.raises(RuntimeError, match="UB budget"):
+        prepare_outputs(*inputs, mode)
+    # Physical Q8 remains legal if a supplied used length limits the working set.
+    assert prepare_outputs(*inputs, mode, seqused_q=inputs[6])[0].shape == (8, 1, 2048)

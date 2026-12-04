@@ -8,22 +8,20 @@
 
 #include "kernel_operator.h"
 #include "../avsg_row_handoff.h"
+#include "../avsg_v2_scheduler.h"
 
 namespace AvsgMatchNs {
 // These fields are local scalar parameters for the recipes device implementation;
 // no second CANN tiling buffer or kernel dispatch is needed.
 struct AvsgMatchTilingData {
     static constexpr int64_t selTopKBlockSize = 1;
-    static constexpr int64_t fullKvBlockSize = 128;
-    static constexpr int32_t fullKvBlockSizeLog2 = 7;
-    static constexpr int64_t selKvBlockSize = fullKvBlockSize;
-    static constexpr int64_t selKvBlockSizeLog2 = fullKvBlockSizeLog2;
     static constexpr int64_t headnum = 1;
     static constexpr int64_t topk = 2048;
 
+    int32_t pageSize;
+    int32_t pageShift;
     int64_t fullMaxBlockNum;
     int64_t selMaxBlockNum;
-    int64_t batchsize;
     int64_t statesize;
     int64_t ubSize;
 };
@@ -38,18 +36,21 @@ namespace AvsgMatchNs {
 // worker can own several disjoint GM-backed requests and reuses its buffers.
 __aicore__ inline void RunAvsgMatch(
     AscendC::TPipe* pipe, GM_ADDR hotBlockTable, GM_ADDR status, GM_ADDR statusOut, GM_ADDR sparseIndices,
-    GM_ADDR slots, GM_ADDR fullBlockTable, GM_ADDR keyLengths, GM_ADDR queryBoundaries,
+    GM_ADDR slots, GM_ADDR fullBlockTable, const avsg_v2::SequenceLengths<const __gm__ int32_t*>& lengths, uint32_t cmpRatio,
     GM_ADDR hits, GM_ADDR copyMapping, GM_ADDR copyCount,
-    uint32_t batch, uint32_t fullPagesPerRequest, uint32_t capacity, uint32_t ubBytes,
+    uint32_t fullPagesPerRequest, int32_t pageSize, int32_t pageShift, uint32_t capacity, uint32_t ubBytes,
     const uint8_t* requests, uint32_t count, avsg_fusion::LocalTopkRow* localRow)
 {
-    const AvsgMatchTilingData config{fullPagesPerRequest, capacity / AvsgMatchTilingData::selKvBlockSize,
-                                     batch, capacity, ubBytes};
+    const AvsgMatchTilingData config{pageSize, pageShift, fullPagesPerRequest, capacity / pageSize,
+                                     capacity, ubBytes};
     AvsgMatchSplitBsReuseVec match(pipe, &config, localRow);
-    match.Init(hotBlockTable, status, statusOut, sparseIndices, slots, fullBlockTable, keyLengths, queryBoundaries,
-               hits, copyMapping, copyCount);
+    match.Init(hotBlockTable, status, statusOut, sparseIndices, slots, fullBlockTable, hits, copyMapping, copyCount);
     for (uint32_t i = 0; i < count; ++i) {
-        match.Process(requests[i]);
+        const uint32_t b = requests[i];
+        const uint32_t first = lengths.Prefix(b), span = lengths.Prefix(b + 1) - first;
+        const uint32_t used = lengths.UsedQ(b), keys = lengths.UsedK(b);
+        const uint32_t committed = avsg_v2::VisibleKeys(used, keys, lengths.Residual(b), cmpRatio, 0);
+        match.Process(b, first, span, keys ? used : 0, keys, committed);
     }
 }
 } // namespace AvsgMatchNs

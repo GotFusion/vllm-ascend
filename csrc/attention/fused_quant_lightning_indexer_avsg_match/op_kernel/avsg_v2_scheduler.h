@@ -141,12 +141,18 @@ AVSG_SCHED_INLINE uint32_t VisibleKeys(uint32_t usedQ, uint32_t usedK, uint32_t 
     return count > 0 ? static_cast<uint32_t>(count / ratio) : 0;
 }
 
+// Both the Host workspace upper bound and each Device schedule include the
+// tail padding of the 128-score Vector stores, even when KV pages are smaller.
+AVSG_SCHED_INLINE uint32_t AlignedScoreStride(uint32_t keys)
+{
+    return ((keys + kS2Base - 1) / kS2Base) * kS2Base;
+}
+
 namespace detail {
 
 template <class T> AVSG_SCHED_INLINE T Min(T a, T b) { return a < b ? a : b; }
 template <class T> AVSG_SCHED_INLINE T Max(T a, T b) { return a > b ? a : b; }
 template <class T> AVSG_SCHED_INLINE T CeilDiv(T n, T d) { return n / d + (n % d != 0); }
-AVSG_SCHED_INLINE uint32_t AlignKeys(uint32_t n) { return CeilDiv(n, kS2Base) * kS2Base; }
 
 struct Tile {
     uint32_t rows, keys, blocks, fullCost;
@@ -324,7 +330,7 @@ AVSG_SCHED_INLINE void StripeSchedule(const Config& c, const Work& w, uint32_t c
         MatchPlan match{b, b % (2 * c.aicNum), 0};
         if (request < w.stripeCount && w.stripes[request].batch == b) {
             const auto& s = w.stripes[request++];
-            const uint32_t stride = AlignKeys(s.keys);
+            const uint32_t stride = AlignedScoreStride(s.keys);
             if (cube >= firstCube && cube - firstCube < s.shards) {
                 const uint32_t i = cube - firstCube;
                 const uint32_t begin = uint64_t(i) * s.maxShards / s.shards * kStripeKeys;
@@ -398,7 +404,7 @@ AVSG_SCHED_INLINE uint32_t LongDecodeSchedule(const Config& c, const Lengths& le
     Cuts cuts;
     const uint32_t base = p.workspace.s1BaseSize;
     BalanceSchedule(c, lengths, w, base, cuts);
-    p.workspace.scoreStride = AlignKeys(w.maxKeys);
+    p.workspace.scoreStride = AlignedScoreStride(w.maxKeys);
     p.workspace.scoreElements = uint64_t(c.aicNum) * base * p.workspace.scoreStride;
     uint64_t tilesBefore = 0;
     uint32_t firstCube = 0, slots = 0, nextAiv = 0;

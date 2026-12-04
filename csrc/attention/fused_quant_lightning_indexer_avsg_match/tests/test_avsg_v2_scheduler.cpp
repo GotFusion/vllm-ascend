@@ -543,10 +543,10 @@ void CheckHotCacheShapes(RunCounts& count)
     const Case shapes[] = {{1, 1, 65536, 2048}, {8, 1, 65536, 2048},
                            {8, 2, 65536, 4096}, {4, 4, 131072, 16384}};
     for (const auto& c : shapes) {
-        CHECK(avsg_match::SupportedDecodeShape(c.batch * c.queries, c.batch, c.capacity / avsg_match::kPage));
+        CHECK(avsg_match::SupportedDecodeShape(c.batch * c.queries, c.batch, c.capacity / 128, 128));
         for (auto mode : {avsg_match::kFp8, avsg_match::kMxFp8, avsg_match::kMxFp4}) {
             const auto ub = avsg_match::k950UsableUbBytes;
-            CHECK(avsg_match::ModeUbBudget(ub, c.keys / avsg_match::kPage, c.capacity, c.queries, mode).Fits(ub));
+            CHECK(avsg_match::ModeUbBudget(ub, c.keys / 128, c.capacity, c.queries, mode).Fits(ub));
         }
         const auto s = Uniform(c.batch, c.queries, c.keys);
         const auto plans = Verify(s, MakeConfig(s, 32, 1, 2048, 32, Q4Mode::ParallelRows), count);
@@ -556,12 +556,56 @@ void CheckHotCacheShapes(RunCounts& count)
             }
         }
     }
-    CHECK(!avsg_match::SupportedDecodeShape(16, 8, 16)); // Two disjoint top-k rows cannot fit in 2K.
-    CHECK(!avsg_match::SupportedDecodeShape(15, 8, 32)); // No uniform per-request Q.
-    CHECK(!avsg_match::SupportedDecodeShape(1, 1, 48));  // Non-power-of-two hash table.
+    CHECK(!avsg_match::SupportedDecodeShape(16, 8, 16, 128)); // Two disjoint top-k rows cannot fit in 2K.
+    CHECK(avsg_match::SupportedDecodeShape(15, 8, 32, 128)); // A ragged 1/2-row batch can fit.
+    CHECK(!avsg_match::SupportedDecodeShape(1, 1, 48, 128));  // Non-power-of-two hash table.
     CHECK(avsg_match::MatchUbBytes(1024, 16384, 4) == 238176);
     CHECK(avsg_match::MatchUbBytes(4960, 16384, 4) <= avsg_match::k950UsableUbBytes);
     CHECK(avsg_match::MatchUbBytes(4961, 16384, 4) > avsg_match::k950UsableUbBytes);
+}
+
+void CheckPageGeometry(RunCounts& count)
+{
+    for (const auto p : {16, 32, 64, 128, 256, 512, 1024}) {
+        CHECK(avsg_match::SupportedDecodeShape(2, 1, 4096 / p, p));
+        CHECK(!avsg_match::SupportedDecodeShape(2, 1, 4096 / p + 1, p));
+        const auto shift = avsg_match::PageShift(p);
+        for (int token : {0, p - 1, p, p + 1, 4095}) {
+            CHECK((token >> shift) == token / p);
+            CHECK((token & (p - 1)) == token % p);
+        }
+        // Odd table width, last token visible: the physical score row still ends on a tile boundary.
+        const uint32_t maxKeys = (2048 / p + 1) * p;
+        const auto s = Uniform(8, 2, maxKeys);
+        const auto plans = Verify(s, MakeConfig(s, 32, 1, 2048, 32, Q4Mode::ParallelRows), count);
+        const auto upper = uint64_t(32 * 4) * AlignedScoreStride(maxKeys);
+        CHECK(AlignedScoreStride(maxKeys) == ((maxKeys + 127) / 128 * 128));
+        CHECK(plans.front().workspace.scoreElements <= upper);
+    }
+    for (const auto p : {0, 8, 48, 192, 2048}) {
+        CHECK(!avsg_match::SupportedDecodeShape(1, 1, 16, p));
+    }
+    constexpr uint64_t ub = avsg_match::k950UsableUbBytes;
+    CHECK(!avsg_match::ModeUbBudget(ub, 131072 / 16, 16384, 4, avsg_match::kFp8, 32, 16).Fits(ub));
+    CHECK(avsg_match::ModeUbBudget(ub, 131072 / 64, 16384, 4, avsg_match::kFp8, 32, 64).Fits(ub));
+}
+
+void CheckSmallHeadBudgets(RunCounts& count)
+{
+    constexpr auto ub = avsg_match::k950UsableUbBytes;
+    for (const uint32_t heads : {16U, 24U}) {
+        for (const auto q : {1U, 3U, 4U}) {
+            const auto shapes = Uniform(q == 1 ? 1U : 8U, q, 65536);
+            Verify(shapes, MakeConfig(shapes, heads, 1, 2048, 32, Q4Mode::ParallelRows), count);
+            for (const auto mode : {avsg_match::kFp8, avsg_match::kMxFp8, avsg_match::kMxFp4}) {
+                const auto baseline = avsg_match::ModeUbBudget(ub, 512, 8192, q, mode, 32);
+                const auto actual = avsg_match::ModeUbBudget(ub, 512, 8192, q, mode, heads);
+                const uint32_t qkBytes = mode == avsg_match::kMxFp4 ? sizeof(uint16_t) : sizeof(float);
+                CHECK(actual.Fits(ub) && actual.match == baseline.match && actual.ld == baseline.ld);
+                CHECK(baseline.li - actual.li == 2 * 2 * (32 - heads) * 128 * qkBytes);
+            }
+        }
+    }
 }
 
 void CheckDecodeCases(RunCounts& count)
@@ -780,9 +824,10 @@ void CheckExtendedCases(RunCounts& count)
 void CheckDecodeCacheHints()
 {
     struct Tiling {
-        uint32_t bSize, maxSeqlenQ;
+        uint32_t bSize, maxSeqlenQ, tSize;
+        uint32_t cmpRatio = 1, gSize = 32;
         uint32_t sparseCount = 2048, capacity = 8192, s2Size = 131072;
-        uint32_t keyStride0 = 128 * 128, keyDequantScaleStride0 = 128;
+        uint32_t keyStride0 = 128 * 128, keyDequantScaleStride0 = 128, blockSize = 128;
     };
     struct Lengths : SequenceLengths<const int32_t*> {
         mutable uint32_t keyReads = 0;
@@ -792,9 +837,11 @@ void CheckDecodeCacheHints()
             return seqUsedK[b];
         }
     };
-    auto check = [](const Shape& shape, const Tiling& tile, bool expectedPlainFp8, bool valid = true) {
+    auto check = [](const Shape& shape, const Tiling& tile, bool expectedPlainFp8, bool valid = true,
+                    bool padding = false, bool residual = false) {
         for (bool plainFp8 : {true, false}) {
-            Lengths lengths{{shape.prefix.data(), shape.keys.data()}};
+            Lengths lengths{{shape.prefix.data(), shape.keys.data(), padding ? shape.used.data() : nullptr,
+                             residual ? shape.residual.data() : nullptr}};
             const auto policy = plainFp8 ? InspectDecodeInputs<true>(lengths, tile)
                                          : InspectDecodeInputs<false>(lengths, tile);
             CHECK(policy.valid == valid);
@@ -815,10 +862,10 @@ void CheckDecodeCacheHints()
     for (const uint32_t batch : {1U, 4U, 8U, 15U, 16U, 17U, 31U, 32U, 33U, 64U, 128U}) {
         for (const uint32_t q : {1U, 4U}) {
             const bool measured = batch == 16 || batch == 32;
-            check(Uniform(batch, q, 65536), {batch, q}, measured);
+            check(Uniform(batch, q, 65536), {batch, q, batch * q}, measured);
         }
     }
-    Tiling tile{16, 1};
+    Tiling tile{16, 1, 16};
     auto shape = Uniform(16, 1, 65535);
     check(shape, tile, false);
     shape = Uniform(16, 1, 65537);
@@ -828,18 +875,53 @@ void CheckDecodeCacheHints()
     ++shape.keys.back(); // The sum still equals 16 * 64K.
     check(shape, tile, false);
     shape = Uniform(16, 1, 65536);
+    tile.gSize = 24;
+    check(shape, tile, false);
+    tile.gSize = 32;
+    tile.blockSize = 16;
+    check(shape, tile, false); // Interleaved short pages can have exactly the profiled 128-page strides.
+    tile.blockSize = 128;
     ++tile.keyStride0;
     check(shape, tile, false);
     --tile.keyStride0;
     ++tile.keyDequantScaleStride0;
     check(shape, tile, false);
     --tile.keyDequantScaleStride0;
-    shape.keys.back() = 2047;
+    shape.keys.back() = 0;
+    check(shape, tile, false);
+    shape.keys.back() = -1;
+    check(shape, tile, false, false);
+    shape.keys.back() = tile.s2Size + 1;
     check(shape, tile, false, false);
     shape = Uniform(16, 4, 65536);
     tile.maxSeqlenQ = 4;
+    tile.tSize = 64;
     tile.capacity = 4096;
     check(shape, tile, false, false);
+
+    Shape ragged;
+    ragged.Add(0, 0, 0);
+    ragged.Add(3, 1, 2047, 3);
+    ragged.Add(2, 2, 2031, 2);
+    tile = {3, 2, 5};
+    check(ragged, tile, false, false); // Without padding information the span of three is active.
+    check(ragged, tile, false, true, true);
+    tile.cmpRatio = 4;
+    check(ragged, tile, false, false, true); // Compressed input requires residual lengths.
+    check(ragged, tile, false, true, true, true);
+    ragged.residual[1] = 4;
+    check(ragged, tile, false, false, true, true);
+    ragged.residual[1] = 0;
+    ragged.used[0] = 1; // Nonempty used Q inside an empty TND span.
+    check(ragged, tile, false, false, true, true);
+    ragged.used[0] = 0;
+    tile.cmpRatio = 1;
+    check(ragged, tile, false, false, true, true);
+    ++tile.tSize;
+    check(ragged, tile, false, false, true);
+    --tile.tSize;
+    ragged.prefix[1] = 4; // Descending interval [4,3).
+    check(ragged, tile, false, false, true);
 }
 
 void CheckInvalidInputs()
@@ -956,6 +1038,8 @@ int main()
         CheckWideWorkspace();
         CheckSequenceAccessor();
         CheckHotCacheShapes(count);
+        CheckPageGeometry(count);
+        CheckSmallHeadBudgets(count);
         CheckDecodeCases(count);
         CheckStripeCutoffs(count);
         CheckStripeShardAllocation();

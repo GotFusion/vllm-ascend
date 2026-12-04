@@ -20,26 +20,22 @@ Use tensors on the same device. The key and key scale can be views with spacing 
 
 | Input | Dtype and shape | Meaning |
 |---|---|---|
-| query, key (modes 1, 3) | FP8 E4M3FN `[T,H,128]`, `[pages,128,1,128]` | TND queries and paged index keys |
-| query, key (mode 5) | `torch.float4_e2m1fn_x2` or packed `torch.uint8`, `[T,H,64]` and `[pages,128,1,64]` | Two E2M1 values per byte, the lower nibble is the even feature |
+| query, key (modes 1, 3) | FP8 E4M3FN `[T,H,128]`, `[pages,P,1,128]` | TND queries and paged index keys |
+| query, key (mode 5) | `torch.float4_e2m1fn_x2` or packed `torch.uint8`, `[T,H,64]` and `[pages,P,1,64]` | Two E2M1 values per byte, the lower nibble is the even feature |
 | weights | FP32 `[T,H]` | Per-query head weights |
-| query_dequant_scale, key_dequant_scale (mode 1) | FP32 `[T,H]`, `[pages,128,1]` | Per-token, per-head scales |
-| query_dequant_scale, key_dequant_scale (modes 3, 5) | `torch.float8_e8m0fnu` `[T,H,2,2]`, `[pages,128,1,2,2]` | One scale per 32 adjacent features. Both storage offsets and the K scale page stride must be even in E8M0 elements |
-| cu_seqlens_q | int32 `[B+1]` | Query boundaries `[0,Q,2Q,…,T]` with `T=B*Q` |
-| seqused_k | int32 `[B]` | Valid key length per request, at least `2048+Q-1` under the causal mask |
+| query_dequant_scale, key_dequant_scale (mode 1) | FP32 `[T,H]`, `[pages,P,1]` | Per-token, per-head scales |
+| query_dequant_scale, key_dequant_scale (modes 3, 5) | `torch.float8_e8m0fnu` `[T,H,2,2]`, `[pages,P,1,2,2]` | One scale per 32 adjacent features. Both storage offsets and the K scale page stride must be even in E8M0 elements |
+| cu_seqlens_q | int32 `[B+1]` | Nondecreasing physical row offsets, starting at 0 and ending at T |
+| seqused_k | int32 `[B]` | Valid index KV rows per request, including zero. For fourfold compression this counts compressed rows |
+| seqused_q (optional) | int32 `[B]` | Active query rows in each physical span, starting at its first row. Omit when every allocated row is active |
+| cmp_residual_k | int32 `[B]` | Required at compression ratio 4. The original length is `4 * seqused_k + cmp_residual_k` with remainder 0–3. Omit at ratio 1 |
 | block_table | int32 `[B,full_pages_per_request]` | Physical source page IDs in the key cache |
-| hot_block_table | int32 `[B,C/128]` | Physical destination page IDs for each request's hot KV pool |
+| hot_block_table | int32 `[B,C/P]` | Physical destination page IDs for each request's hot KV pool |
 | status | int32 `[B,2*C]`, mutable | Two packed AVSG state words per persistent slot |
 
-Choose `quant_mode=1` for FP8 (default), `5` for MXFP4 or `3` for MXFP8. All three use `topk=2048`, `mask_mode=3`, `cmp_ratio=1`, `selection_topk_block_size=1` and `clear_mtp_tail=True`. Leave the optional `seqused_q` and `cmp_residual_k` inputs unset.
+Choose `quant_mode=1` for FP8 (default), `5` for MXFP4 or `3` for MXFP8. All three use `topk=2048`, `mask_mode=3`, `cmp_ratio=1` or `4`, `selection_topk_block_size=1` and `clear_mtp_tail=True`. At ratio 4, the index K, full source KV and hot KV must use the same compressed-row numbering. Each miss copies one such row.
 
-Use 32 or 64 query heads (H) and 128 tokens per page. The supported pairs of query rows per request (Q) and hot slots per request (C) are listed below. The 64-head path exchanges indices through global memory to leave the Vector scratch space available for scoring.
-
-| Q | Supported C |
-|---:|---|
-| 1 | 2,048, 4,096, 8,192 |
-| 2 | 4,096 |
-| 4 | 8,192, 16,384 |
+Use 16, 24, 32 or 64 query heads (H) and a power-of-two page size P from 16 to 1,024 tokens. Source and hot page tables use the same P. The per-core UB check includes both tables, so a smaller page can limit the usable history at a given hot capacity. Each request has 2,048, 4,096, 8,192 or 16,384 hot slots (C). Its active query count must satisfy `used_q * topk <= C` and fit the per-core UB budget. T must be positive. For example, four active queries fit an 8K cache at Top-K 2,048; two disjoint queries require at least 4K slots. The 64-head path exchanges indices through global memory to leave Vector scratch available for scoring.
 
 The valid prefix must fit its block table and the 24-bit logical token field. The page IDs for referenced source and destination rows must be valid for the corresponding storage, with physical row addresses representable as int32.
 
@@ -50,7 +46,7 @@ The valid prefix must fit its block table and the 24-bit logical token field. Th
 | mapping | `[T,1,2048,2]` | First `counts[t,0]` pairs are physical full-cache source and hot-cache destination row addresses |
 | counts | `[T,1]` | Number of KV rows to copy for each query |
 
-For example, use `hot_block_table[b,slot//128]*128 + slot%128` to translate a returned slot to the hot physical row. On invalid device sequence lengths, `hits` and `counts` are all `-1`, the operator preserves the request state, and the slots and mapping are undefined. Shape and dtype errors are reported before launch.
+For example, use `hot_block_table[b,slot//P]*P + slot%P` to translate a returned slot to the hot physical row. Padding rows have slots and mapping filled with -1 and counts of zero. Empty requests produce zero hits and preserve their complete state. In a short prefix only visible keys can produce a slot. On invalid device sequence lengths, `hits` and `counts` are all `-1`, the operator preserves the request state, and the slots and mapping are undefined. Shape and dtype errors are reported before launch.
 
 ## Validation
 

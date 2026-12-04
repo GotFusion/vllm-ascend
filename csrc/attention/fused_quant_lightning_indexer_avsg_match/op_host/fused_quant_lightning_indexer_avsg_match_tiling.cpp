@@ -5,6 +5,7 @@
 #include "fused_quant_lightning_indexer_avsg_match_tiling.h"
 #include "log/log.h"
 #include "operator_contract.h"
+#include "../op_kernel/avsg_v2_scheduler.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 
@@ -78,9 +79,8 @@ ge::graphStatus Tile(gert::TilingContext* context)
                     selectionBlock == nullptr || clearMtpTail == nullptr || keyStrideAttr == nullptr ||
                     scaleStrideAttr == nullptr ||
                     !SupportedDecodeAttrs(*quantMode, *topk, *maskMode, *cmpRatio, *selectionBlock, *clearMtpTail) ||
-                    context->GetOptionalInputShape(UsedQueries) != nullptr ||
-                    context->GetOptionalInputShape(CompressionResidual) != nullptr,
-                OP_LOGE(context->GetNodeName(), "Expected supported quantized causal decode without padding or compression."),
+                    (context->GetOptionalInputShape(CompressionResidual) != nullptr) != (*cmpRatio == 4),
+                OP_LOGE(context->GetNodeName(), "Invalid quantized causal decode attributes or compression residual."),
                 return ge::GRAPH_FAILED);
     const bool mx = IsMx(*quantMode);
     const bool packed = *quantMode == kMxFp4;
@@ -105,25 +105,34 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const int64_t batch = shape(KeyLengths).GetDim(0);
     const int64_t queryBoundaryCount = shape(QueryBoundaries).GetDim(0);
     const int64_t pages = shape(Key).GetDim(0);
+    const int64_t pageSize = shape(Key).GetDim(1);
     const int64_t fullPages = shape(FullTable).GetDim(1);
     const int64_t hotPages = shape(HotTable).GetDim(1);
-    OP_CHECK_IF(batch <= 0 || batch > kMaxBatch || !SupportedDecodeShape(rows, batch, hotPages),
-                OP_LOGE(context->GetNodeName(), "Expected Q1 with 2K/4K/8K slots, Q2 with 4K, or Q4 with 8K/16K."),
+    const bool padded = context->GetOptionalInputShape(UsedQueries) != nullptr;
+    for (auto index : {UsedQueries, CompressionResidual}) {
+        const auto* optional = context->GetOptionalInputShape(index);
+        if (optional == nullptr) continue;
+        const auto* desc = context->GetOptionalInputDesc(index);
+        OP_CHECK_IF(desc == nullptr || desc->GetDataType() != ge::DT_INT32 ||
+                        optional->GetStorageShape() != gert::Shape({batch}),
+                    OP_LOGE(context->GetNodeName(), "Optional lengths must be INT32 [B]."),
+                    return ge::GRAPH_FAILED);
+    }
+    OP_CHECK_IF(!SupportedDecodeShape(rows, batch, hotPages, pageSize, padded),
+                OP_LOGE(context->GetNodeName(), "Invalid TND rows, batch size, page size or hot cache capacity."),
                 return ge::GRAPH_FAILED);
-    const int64_t queries = rows / batch;
-    const int64_t capacity = hotPages * kPage;
-    const int64_t minPages = (kTopK + queries - 1 + kPage - 1) / kPage;
-    OP_CHECK_IF(pages <= 0 || pages > (static_cast<int64_t>(INT32_MAX) + 1) / kPage ||
-                    fullPages < minPages || fullPages > kInvalidToken / kPage || rows * fullPages > UINT32_MAX,
+    const int64_t capacity = hotPages * pageSize;
+    OP_CHECK_IF(pages <= 0 || pages > (static_cast<int64_t>(INT32_MAX) + 1) / pageSize ||
+                    fullPages < 1 || fullPages > kInvalidToken / pageSize || rows * fullPages > UINT32_MAX,
                 OP_LOGE(context->GetNodeName(), "Invalid page counts for the causal top-k and AVSG address range."),
                 return ge::GRAPH_FAILED);
 
     const auto heads = shape(Query).GetDim(1);
     const gert::Shape rowHeads({rows, heads});
     const auto qScale = mx ? gert::Shape({rows, heads, kMxScalePairs, kPackedElements}) : rowHeads;
-    const auto kScale = mx ? gert::Shape({pages, kPage, 1, kMxScalePairs, kPackedElements}) : gert::Shape({pages, kPage, 1});
+    const auto kScale = mx ? gert::Shape({pages, pageSize, 1, kMxScalePairs, kPackedElements}) : gert::Shape({pages, pageSize, 1});
     OP_CHECK_IF(!SupportedHeads(heads) || shape(Query) != gert::Shape({rows, heads, kDim}) ||
-                    shape(Key) != gert::Shape({pages, kPage, 1, kDim}) ||
+                    shape(Key) != gert::Shape({pages, pageSize, 1, kDim}) ||
                     shape(Weights) != rowHeads || shape(QueryScale) != qScale ||
                     shape(KeyScale) != kScale ||
                     queryBoundaryCount != batch + 1 ||
@@ -182,15 +191,12 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const uint32_t vectorCores = blocks * kVectorsPerCube;
     uint64_t ub = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
-    const auto budget = ModeUbBudget(ub, fullPages, capacity, queries, *quantMode, heads);
-    OP_CHECK_IF(ub > UINT32_MAX || ub % kUbBlock != 0 || !budget.Fits(ub),
-                OP_LOGE(context->GetNodeName(),
-                        "Per-core UB bytes: available=%llu LI=%llu LD=%llu Match=%llu.",
-                        static_cast<unsigned long long>(ub), static_cast<unsigned long long>(budget.li),
-                        static_cast<unsigned long long>(budget.ld), static_cast<unsigned long long>(budget.match)),
+    const auto queries = MaxUsedQueries(ub, rows, fullPages, capacity, *quantMode, heads, pageSize);
+    OP_CHECK_IF(ub > UINT32_MAX || ub % kUbBlock != 0 || queries == 0 || (!padded && rows > batch * queries),
+                OP_LOGE(context->GetNodeName(), "Per-core UB budget exceeded for the hot cache and query rows."),
                 return ge::GRAPH_FAILED);
 
-    const uint32_t maxLength = static_cast<uint32_t>(fullPages * kPage);
+    const uint32_t maxLength = static_cast<uint32_t>(fullPages * pageSize);
     FusedQuantLightningIndexerAvsgMatchTilingData tile;
     tile.set_bSize(batch);
     tile.set_tSize(rows);
@@ -202,7 +208,8 @@ ge::graphStatus Tile(gert::TilingContext* context)
     tile.set_keyStride0(keyStride);
     tile.set_keyDequantScaleStride0(scaleStride);
     tile.set_usedCoreNum(blocks);
-    tile.set_blockSize(kPage);
+    tile.set_blockSize(pageSize);
+    tile.set_blockShift(PageShift(pageSize));
     tile.set_maxBlockNumPerBatch(fullPages);
     tile.set_sparseMode(kCausalMask);
     tile.set_capacity(capacity);
@@ -223,7 +230,8 @@ ge::graphStatus Tile(gert::TilingContext* context)
     // LongDecode assigns one score slab per Cube. A Cube can contribute to
     // at most two split M tiles: the first and last tiles of its interval.
     const uint64_t idsBytes = uint64_t(rows) * kTopK * sizeof(int32_t);
-    const uint64_t scoreBytes = uint64_t(blocks) * kQueriesPerCubeTile * maxLength * sizeof(uint16_t);
+    const uint64_t scoreBytes = uint64_t(blocks) * kQueriesPerCubeTile *
+                                avsg_v2::AlignedScoreStride(maxLength) * sizeof(uint16_t);
     const uint64_t ldElements = uint64_t(2) * blocks * kQueriesPerCubeTile * kTopK;
     workspace[0] = platform.GetLibApiWorkSpaceSize() + idsBytes + scoreBytes +
                    ldElements * (sizeof(uint16_t) + sizeof(int32_t));

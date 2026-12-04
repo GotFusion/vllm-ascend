@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU replay of long-prefix decode in cann-recipes-infer@42eb92c, including both packed state words."""
+"""CPU replay of AVSG decode, including both packed state words and the committed MTP boundary."""
 
 import numpy as np
 import torch
@@ -65,7 +65,7 @@ def _scatter_buckets(table, buckets, entries):
     table[buckets[chosen]] = entries[chosen]
 
 
-def _match_request(tokens, state, length, cold, hot, page_size, slots, mapping, counts):
+def _match_request(tokens, state, length, first_uncommitted, cold, hot, page_size, slots, mapping, counts):
     capacity = len(state)
     _age(state)
     # Protect all rows against eviction before the first request-local allocation.
@@ -95,12 +95,24 @@ def _match_request(tokens, state, length, cold, hot, page_size, slots, mapping, 
         mapping[t, :count, 1] = hot[allocated // page_size] * page_size + allocated % page_size
 
     resident = state[:, 0] & TOKEN_MASK
-    uncommitted = (resident != TOKEN_MASK) & (resident >= length - len(tokens) + 1)
+    uncommitted = (resident != TOKEN_MASK) & (resident >= first_uncommitted)
     state[uncommitted, 0] = TOKEN_MASK
     return hits
 
 
-def cpu_avsg_match(indices, status, full_pages, hot_pages, cu_seqlens_q, key_lengths, page_size):
+def cpu_avsg_match(
+    indices,
+    status,
+    full_pages,
+    hot_pages,
+    cu_seqlens_q,
+    key_lengths,
+    page_size,
+    *,
+    used_q=None,
+    cmp_ratio=1,
+    residual=None,
+):
     """Replay one step on CPU; return slots, hits, mapping, counts and a new persistent status tensor."""
     rows = indices.numpy().reshape(len(indices), -1)
     batch = len(status)
@@ -111,11 +123,19 @@ def cpu_avsg_match(indices, status, full_pages, hot_pages, cu_seqlens_q, key_len
     hits = np.zeros(batch, dtype=np.int32)
     bounds = np.asarray(cu_seqlens_q)
     for b in range(batch):
-        span = slice(bounds[b], bounds[b + 1])
+        active = int(bounds[b + 1] - bounds[b] if used_q is None else used_q[b])
+        length = int(key_lengths[b])
+        if active == 0 or length == 0:
+            continue
+        span = slice(bounds[b], bounds[b] + active)
+        # Token IDs and physical copy rows use compressed units; causal rollback is specified in original tokens.
+        physical_length = length * cmp_ratio + (0 if residual is None else int(residual[b]))
+        first_uncommitted = min(length, max(0, (physical_length - active + 1) // cmp_ratio))
         hits[b] = _match_request(
             rows[span],
             state[b],
-            int(key_lengths[b]),
+            length,
+            first_uncommitted,
             full_pages[b].numpy(),
             hot_pages[b].numpy(),
             page_size,

@@ -71,11 +71,11 @@ AVSG_UB_CONSTEXPR uint64_t LdPeakBytes(uint64_t usableUb, uint64_t retainedRows)
 // Resident allocations are followed by the peak of two mutually exclusive
 // cursor branches in StageOne. The victim scan can emit the whole status;
 // hash insertion holds two masks and eight int32 arrays through fingerprinting.
-AVSG_UB_CONSTEXPR uint64_t MatchUbBytes(uint64_t fullPages, uint64_t capacity, uint64_t queries)
+AVSG_UB_CONSTEXPR uint64_t MatchUbBytes(uint64_t fullPages, uint64_t capacity, uint64_t queries, uint64_t pageSize = 128)
 {
     const uint64_t resident = kUbBlock + queries * kTopK * sizeof(int32_t) +
         Align32(sizeof(int32_t)) + Align32(queries * sizeof(int32_t)) + capacity * 2 * sizeof(int32_t) +
-        (Align32(fullPages) + Align32(capacity / 128)) * sizeof(int32_t);
+        (Align32(fullPages) + Align32(capacity / pageSize)) * sizeof(int32_t);
     const uint64_t victimScan = kTopK + capacity * sizeof(int32_t);
     const uint64_t insert = 2 * kTopK + 8 * kTopK * sizeof(int32_t);
     return resident + Larger(victimScan, insert);
@@ -87,12 +87,12 @@ struct UbBudget {
 };
 
 AVSG_UB_CONSTEXPR UbBudget DecodeUbBudget(uint64_t usable, uint64_t fullPages, uint64_t capacity, uint64_t queries,
-                                           uint64_t qkBytes, bool cubeScales, uint64_t heads = 32)
+                                           uint64_t qkBytes, bool cubeScales, uint64_t heads = 32, uint64_t pageSize = 128)
 {
     const uint64_t retained = MayRetainRows(heads) ? queries : 0;
     return {VectorScratchBytes(qkBytes, cubeScales, heads) + RowReservation(retained),
             Larger(LdPeakBytes(usable, 0), LdPeakBytes(usable, retained)),
-            MatchUbBytes(fullPages, capacity, queries)};
+            MatchUbBytes(fullPages, capacity, queries, pageSize)};
 }
 } // namespace avsg_match
 

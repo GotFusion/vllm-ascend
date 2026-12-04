@@ -148,8 +148,8 @@ __aicore__ inline void RunQuantized(
                 pipe.Reset();
             }
             AvsgMatchNs::RunAvsgMatch(&pipe, hotBlockTable, status, statusOut, sparseIndices, slots, fullBlockTable,
-                                      keyLengths, queryBoundaries, hits, copyMapping, copyCount, shape.bSize,
-                                      shape.maxBlockNumPerBatch, shape.capacity, shape.ubBytes,
+                                      lengths, shape.cmpRatio, hits, copyMapping, copyCount,
+                                      shape.maxBlockNumPerBatch, shape.blockSize, shape.blockShift, shape.capacity, shape.ubBytes,
                                       local.requests, local.count, retained);
         }
     }
