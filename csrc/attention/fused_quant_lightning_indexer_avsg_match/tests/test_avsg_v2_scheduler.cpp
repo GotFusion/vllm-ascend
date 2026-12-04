@@ -613,6 +613,39 @@ void CheckStripeCutoffs(RunCounts& count)
     CHECK(Verify(s, cfg, count).front().tier == Tier::LongDecode);
 }
 
+void CheckStripeShardAllocation()
+{
+    auto check = [](const Shape& shape, uint32_t cubes, const std::vector<uint32_t>& expected) {
+        const auto cfg = MakeConfig(shape, 32, 1, 2048, cubes, Q4Mode::ParallelRows);
+        detail::Work work{};
+        CHECK(detail::Inspect(cfg, shape, 4, work));
+        CHECK(work.canStripe && work.stripeCount == expected.size());
+        detail::MakeStripes(cfg, work);
+        for (uint32_t i = 0; i < work.stripeCount; ++i) {
+            CHECK(work.stripes[i].shards == expected[i]);
+        }
+    };
+
+    check(Uniform(3, 1, 65536), 8, {3, 3, 2}); // Equal work, earlier requests win ties.
+    check(Uniform(2, 4, 16384), 32, {8, 8});  // Both requests exhaust their page groups.
+    auto mixedLengths = Uniform(2, 1, 65536);
+    --mixedLengths.keys.front();
+    check(mixedLengths, 5, {2, 3}); // Same shard cap; one extra valid key changes the winner.
+
+    Shape mixedCaps;
+    mixedCaps.Add(2, 2, 16384);
+    mixedCaps.Add(1, 1, 32767);
+    check(mixedCaps, 24, {8, 16}); // Both weights are 32,767; only the second can exceed 8.
+
+    Shape padded;
+    padded.Add(4, 1, 65536);
+    padded.Add(3, 0, 131072);
+    padded.Add(1, 1, 0);
+    padded.Add(2, 1, 65536);
+    padded.Add(1, 1, 65536);
+    check(padded, 7, {3, 2, 2}); // Physical query spans and inactive requests do not add work.
+}
+
 void CheckQuantizedStripePolicy(RunCounts& count)
 {
     auto mixedLengths = Uniform(4, 1, 65535);
@@ -872,6 +905,7 @@ int main()
         CheckSequenceAccessor();
         CheckDecodeCases(count);
         CheckStripeCutoffs(count);
+        CheckStripeShardAllocation();
         CheckQuantizedStripePolicy(count);
         CheckDecodeCacheHints();
         CheckExtendedCases(count);

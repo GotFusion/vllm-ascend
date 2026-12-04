@@ -223,15 +223,33 @@ AVSG_SCHED_INLINE bool Inspect(const Config& c, const Lengths& lengths, uint32_t
     return true;
 }
 
-// Assign each spare Cube to the longest remaining score-row work per shard.
-// The tail stripe may be short. All starts are multiples of 16 physical pages.
-AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
+AVSG_SCHED_INLINE bool TryAssignUniformShards(uint32_t cubes, Work& w)
 {
-    // Short prefixes and large batches can select an unsplit tier once that kernel is enabled.
-    if (!w.canStripe || w.maxKeys < 16U * 1024 || c.gSize == 64 || w.stripeCount == 0) {
+    // Check for uniform work only when at least one full round of assignments remains.
+    const uint32_t requests = w.stripeCount;
+    if (requests > cubes / 2) {
         return false;
     }
-    for (uint32_t count = w.stripeCount; count < c.aicNum; ++count) {
+    const auto& first = w.stripes[0];
+    for (uint32_t i = 1; i < requests; ++i) {
+        const auto& s = w.stripes[i];
+        if (s.weight != first.weight || s.maxShards != first.maxShards) {
+            return false;
+        }
+    }
+    // Equal positive weights select the least-sharded request, breaking ties in input order.
+    const uint32_t base = cubes / requests;
+    const uint32_t extra = cubes % requests;
+    for (uint32_t i = 0; i < requests; ++i) {
+        w.stripes[i].shards = Min(first.maxShards, base + (i < extra));
+    }
+    return true;
+}
+
+// Assign each spare Cube to the longest remaining score-row work per shard.
+AVSG_SCHED_INLINE void AssignWeightedShards(uint32_t cubes, Work& w)
+{
+    for (uint32_t count = w.stripeCount; count < cubes; ++count) {
         uint32_t best = w.stripeCount;
         for (uint32_t i = 0; i < w.stripeCount; ++i) {
             const auto& s = w.stripes[i];
@@ -246,6 +264,18 @@ AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
             break;
         }
         ++w.stripes[best].shards;
+    }
+}
+
+// The tail stripe may be short. All starts are multiples of 16 physical pages.
+AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
+{
+    // Short prefixes and large batches can select an unsplit tier once that kernel is enabled.
+    if (!w.canStripe || w.maxKeys < 16U * 1024 || c.gSize == 64 || w.stripeCount == 0) {
+        return false;
+    }
+    if (w.stripeCount < c.aicNum && !TryAssignUniformShards(c.aicNum, w)) {
+        AssignWeightedShards(c.aicNum, w);
     }
     // A tier applies to the whole batch. Match the measured shape on every
     // active request using its actual keys and the Cubes assigned above.
