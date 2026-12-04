@@ -86,6 +86,7 @@ class Case:
         quant_mode=FP8,
         heads=HEADS,
         page_size=PAGE,
+        topk=TOPK,
         query_spans=None,
         used_q=None,
         cmp_ratio=1,
@@ -100,6 +101,7 @@ class Case:
         self.capacity = capacity
         self.length = length
         self.page_size = page_size
+        self.topk = topk
         self.heads = heads
         self.quant_mode = quant_mode
         self.fused = load_fused()
@@ -143,6 +145,7 @@ class Case:
             self.hot_table,
             self.status,
             self.quant_mode,
+            topk=self.topk,
             seqused_q=self.used_q,
             cmp_ratio=self.cmp_ratio,
             cmp_residual_k=self.residual,
@@ -168,7 +171,7 @@ class Case:
             self.heads,
             1,
             DIM,
-            TOPK,
+            self.topk,
             self.quant_mode,
             batch_size=self.batch,
             max_seqlen_k=max(self.key_lengths),
@@ -180,7 +183,7 @@ class Case:
             self.weights,
             self.query_scale,
             self.key_scale,
-            TOPK,
+            self.topk,
             self.quant_mode,
             block_table=self.full_table,
             metadata=metadata,
@@ -207,7 +210,7 @@ class Case:
 def check_step(case, query, memory, match_state=None, *, expect_tail=True):
     ids = case.reference(query)
     ordered = ids.cpu()
-    expected = ordered.long().view(-1, TOPK)
+    expected = ordered.long().view(-1, case.topk)
     cpu_reference = case.expected_match(ordered)
     slots, hits, plan, counts = (output.cpu() for output in case.run(query))
     if match_state is not None:
@@ -225,17 +228,17 @@ def check_step(case, query, memory, match_state=None, *, expect_tail=True):
         torch.testing.assert_close(slots, ids.cpu())
         torch.testing.assert_close(hits, gold_hits.cpu())
         torch.testing.assert_close(counts, gold_counts.cpu())
-        valid_pairs = torch.arange(TOPK) < counts.unsqueeze(-1)
+        valid_pairs = torch.arange(case.topk) < counts.unsqueeze(-1)
         torch.testing.assert_close(plan[valid_pairs], gold_plan.cpu()[valid_pairs])
         torch.testing.assert_close(case.status.cpu(), match_state.cpu())
     for actual, gold in zip((slots, hits, plan, counts, case.status.cpu()), cpu_reference):
         torch.testing.assert_close(actual, gold)
     rows = case.bounds[-1]
-    assert slots.shape == (rows, 1, TOPK) and hits.shape == (case.batch,)
-    assert plan.shape == (rows, 1, TOPK, 2) and counts.shape == (rows, 1)
+    assert slots.shape == (rows, 1, case.topk) and hits.shape == (case.batch,)
+    assert plan.shape == (rows, 1, case.topk, 2) and counts.shape == (rows, 1)
     assert all(output.dtype == torch.int32 for output in (slots, hits, plan, counts))
-    slots = slots.long().view(rows, TOPK)
-    plan = plan.long().view(rows, TOPK, 2)
+    slots = slots.long().view(rows, case.topk)
+    plan = plan.long().view(rows, case.topk, 2)
     counts = counts.flatten()
     status = case.status.cpu().view(case.batch, case.capacity, 2)
     active_rows = case.used_q.cpu().tolist() if case.used_q is not None else None
@@ -254,10 +257,10 @@ def check_step(case, query, memory, match_state=None, *, expect_tail=True):
             visible = (
                 min(length, max(0, (original_length - active + lane + 1) // case.cmp_ratio)) if lane < active else 0
             )
-            assert int(valid[lane].sum()) == min(TOPK, visible)
+            assert int(valid[lane].sum()) == min(case.topk, visible)
             assert (ids[lane][valid[lane]] < visible).all()
             count = int(counts[index])
-            assert 0 <= count <= min(TOPK, visible)
+            assert 0 <= count <= min(case.topk, visible)
             src, dst = plan[index, :count].unbind(-1)
             source = physical_rows(case.full_pages[b], ids[lane][valid[lane]], case.page_size)
             assert len(src.unique()) == len(dst.unique()) == count
@@ -351,7 +354,7 @@ def install_topk_groups(case, starts):
     one = 2 if packed else int(torch.tensor(1.0).to(torch.float8_e4m3fn).view(torch.uint8))
     key = torch.zeros(case.key.shape, dtype=torch.uint8)
     for group, start in enumerate(starts):
-        ids = torch.arange(start, start + TOPK)
+        ids = torch.arange(start, start + case.topk)
         key[
             case.full_pages[:, ids // case.page_size].long(), ids % case.page_size, 0, group if packed else 2 * group
         ] = one
@@ -630,6 +633,15 @@ def test_ragged_query_padding_and_short_keys(quant_mode, explicit_used):
         assert (slots == -1).all() and (mapping == -1).all() and (hits == 0).all() and (counts == 0).all()
         torch.testing.assert_close(case.status.cpu(), before)
 
+    # Restore active queries and empty every KV sequence. No status word should age.
+    if explicit_used:
+        case.used_q.copy_(torch.tensor(used_q, dtype=torch.int32))
+    case.k_lens.zero_()
+    before = case.status.cpu()
+    slots, hits, mapping, counts = (x.cpu() for x in case.run(case.queries[0]))
+    assert (slots == -1).all() and (mapping == -1).all() and (hits == 0).all() and (counts == 0).all()
+    torch.testing.assert_close(case.status.cpu(), before)
+
 
 @pytest.mark.parametrize("quant_mode", QUANT_MODES)
 @pytest.mark.parametrize(
@@ -729,6 +741,46 @@ def test_split_batch_with_empty_padded_and_short_rows(quant_mode):
     memory = torch.full((case.batch * case.capacity,), -1, dtype=torch.long)
     for query in case.queries:
         check_step(case, query, memory)
+
+
+@pytest.mark.parametrize("quant_mode", QUANT_MODES)
+@pytest.mark.parametrize(
+    ("topk", "lanes", "capacity", "length", "page_size"),
+    [
+        pytest.param(64, 14, 2048, 4097, 1024, id="k64_q14_p1024"),
+        pytest.param(192, 4, 2048, 65536, 128, id="k192_dense_and_striped"),
+        pytest.param(320, 2, 2048, 2041, 128, id="k320_q2"),
+        pytest.param(1984, 1, 2048, 65536, 128, id="k1984_q1"),
+        pytest.param(2112, 1, 4096, 8193, 128, id="k2112_q1"),
+        pytest.param(4096, 1, 4096, 8193, 128, id="k4096_q1"),
+    ],
+)
+def test_topk_width_and_query_capacity(quant_mode, topk, lanes, capacity, length, page_size):
+    # Compare the independent AVSG kernel on its dense K<=2048 contract.
+    # Q14 and wider K also exercise a partially valid mask against the CPU state machine.
+    compare_original = lanes < 14 and topk <= TOPK
+    lengths = [topk + lanes if compare_original else topk - 7, length]
+    case = Case(
+        2, lanes, capacity, length, steps=2, quant_mode=quant_mode, topk=topk, key_lengths=lengths, page_size=page_size
+    )
+    memory = torch.full((case.batch * capacity,), -1, dtype=torch.long)
+    match_state = None
+    if compare_original:
+        if not hasattr(torch.ops.custom, "npu_avsg_match"):
+            import_module("custom_ops")
+        match_state = case.status.clone()
+    for step in (0, 0, 1):
+        check_step(case, case.queries[step], memory, match_state)
+    if lanes == 14:
+        # The 15th row fits the 2K cache at K=64, but exceeds the decode row limit.
+        outside = Case(1, 15, capacity, length, steps=1, quant_mode=quant_mode, topk=topk, used_q=[14])
+        _, hits, _, _ = outside.run(outside.queries[0])
+        assert hits.cpu()[0] >= 0
+        before = outside.status.cpu()
+        outside.used_q[0] = 15
+        _, hits, _, counts = outside.run(outside.queries[0])
+        assert (hits.cpu() == -1).all() and (counts.cpu() == -1).all()
+        torch.testing.assert_close(outside.status.cpu(), before)
 
 
 def benchmark():

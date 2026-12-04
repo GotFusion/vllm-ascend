@@ -31,16 +31,6 @@
 
 namespace QLIV2Kernel {
 using namespace QLIV2Common;
-constexpr uint32_t TRUNK_LEN_16K = 16384;
-constexpr uint32_t TRUNK_LEN_12K = 12288;
-constexpr uint32_t TRUNK_LEN_8K = 8192;
-constexpr uint32_t TRUNK_LEN_4K = 4096;
-constexpr uint32_t TRUNK_LEN_2K = 2048;
-constexpr uint32_t TOPK_2K = 2048;
-constexpr uint32_t TOPK_3K = 3072;
-constexpr uint32_t TOPK_4K = 4096;
-constexpr uint32_t TOPK_5K = 5120;
-constexpr uint32_t TOPK_6K = 6144;
 constexpr uint32_t DUPSIZE = 256; // duplicate所需额外地址空间
 
 template <typename QLIV2T>
@@ -294,7 +284,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitLdScratch(Allocator* allocator)
 {
 
     const uint32_t retainedRows = retained_ == nullptr ? 0 : retained_->StorageBytes() / (topkCount_ * sizeof(int32_t));
-    trunkLenLd_ = avsg_match::LdTrunkElements(usableUbBytes_, retainedRows);
+    trunkLenLd_ = avsg_match::LdTrunkElements(usableUbBytes_, retainedRows, topkCount_);
 
     // 更新topkOp_的trunkLen，使GetSharedTmpBufferSize返回正确尺寸
     topkOp_.Init(topkCount_, trunkLenLd_);
@@ -340,12 +330,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitParams(const struct QLIV2Common:
     maxBlockNumPerBatch_ = constInfo.maxBlockNumPerBatch;
     returnValueFlag = constInfo.returnValue;
     blockId_ = GetBlockIdx();
-    trunkLen_ = constInfo.sparseCount <= TOPK_2K ? TRUNK_LEN_16K :
-                constInfo.sparseCount <= TOPK_3K ? TRUNK_LEN_12K :
-                constInfo.sparseCount <= TOPK_4K ? TRUNK_LEN_8K :
-                constInfo.sparseCount <= TOPK_5K ? TRUNK_LEN_4K :
-                constInfo.sparseCount <= TOPK_6K ? TRUNK_LEN_2K :
-                                                   TRUNK_LEN_12K;
+    trunkLen_ = avsg_match::ScoreTrunkElements(constInfo.sparseCount);
     topkCount_ = constInfo.sparseCount;
     topkCountAlign256_ = QLIV2Common::Align(constInfo.sparseCount, (uint64_t)256); // topkCount对齐到256
     topkCountAlign16_ = QLIV2Common::Align(constInfo.sparseCount, (uint64_t)16);   // topkCount对齐到16

@@ -139,7 +139,7 @@ def test_avsg_rejects_unsupported_cache_geometry(prepare_outputs, queries, capac
     [
         {"quant_mode": 2},
         {"quant_mode": 4},
-        {"topk": 1024},
+        {"topk": 96},
         {"mask_mode": 0},
         {"cmp_ratio": 4},
         {"selection_topk_block_size": 2},
@@ -423,3 +423,58 @@ def test_query_ub_limit_for_16k_cache(prepare_outputs, mode):
         prepare_outputs(*inputs, mode)
     # Physical Q8 remains legal if a supplied used length limits the working set.
     assert prepare_outputs(*inputs, mode, seqused_q=inputs[6])[0].shape == (8, 1, 2048)
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5])
+@pytest.mark.parametrize(
+    ("topk", "queries", "capacity"),
+    [
+        (64, 14, 2048),
+        (192, 4, 2048),
+        (320, 2, 2048),
+        (1984, 1, 2048),
+        (2048, 1, 2048),
+        (2112, 1, 4096),
+        (4096, 1, 4096),
+    ],
+)
+def test_topk_decode_outputs(prepare_outputs, mode, topk, queries, capacity):
+    kwargs = dict(batch=2, queries=queries, capacity=capacity, pages=65)
+    inputs = meta_inputs(**kwargs) if mode == 1 else mx_inputs(mode, **kwargs)
+    slots, hits, mapping, counts = prepare_outputs(*inputs, mode, topk=topk)
+    assert slots.shape == (2 * queries, 1, topk) and mapping.shape == (*slots.shape, 2)
+    assert hits.shape == (2,) and counts.shape == (2 * queries, 1)
+
+
+@pytest.mark.parametrize("mode", [1, 3, 5])
+@pytest.mark.parametrize(
+    ("topk", "queries", "capacity"),
+    [(0, 1, 2048), (63, 1, 2048), (65, 1, 2048), (8256, 1, 8192), (2112, 1, 2048), (8192, 1, 8192), (64, 15, 2048)],
+)
+def test_reject_topk_alignment_capacity_and_ub(prepare_outputs, mode, topk, queries, capacity):
+    kwargs = dict(queries=queries, capacity=capacity, pages=65)
+    inputs = meta_inputs(**kwargs) if mode == 1 else mx_inputs(mode, **kwargs)
+    with pytest.raises(RuntimeError, match="supported|capacity|hot cache|topk|Top-K|UB budget"):
+        prepare_outputs(*inputs, mode, topk=topk)
+
+
+@pytest.mark.parametrize("topk", [64, 192, 320, 1984, 2048, 2112, 4096])
+def test_cpu_variable_topk_and_invalid_tail(topk):
+    # A sorted row containing every live key once must preserve order, physical row
+    # translations, and an invalid suffix; its second invocation hits every prior insert.
+    length, page = topk - 7, 128
+    capacity = 1 << max(11, (topk - 1).bit_length())
+    ids = torch.full((1, 1, topk), -1, dtype=torch.int32)
+    keys = torch.arange(length - 1, -1, -1, dtype=torch.int32)
+    ids[0, 0, :length] = keys
+    full = torch.arange((length - 1) // page, -1, -1, dtype=torch.int32).unsqueeze(0)
+    hot = torch.arange(capacity // page - 1, -1, -1, dtype=torch.int32).unsqueeze(0)
+    state = torch.full((1, 2 * capacity), -1, dtype=torch.int32)
+    for step in range(2):
+        slots, hits, mapping, counts, state = cpu_avsg_match(ids, state, full, hot, [0, 1], [length], page)
+        torch.testing.assert_close(slots, ids)
+        assert counts.item() == (0 if step else length) and hits.item() == (length if step else 0)
+        if step == 0:
+            torch.testing.assert_close(mapping[0, 0, :length, 0], full[0, keys // page] * page + keys % page)
+            torch.testing.assert_close(mapping[0, 0, :length, 1], hot[0, keys // page] * page + keys % page)
+        assert (mapping[0, 0, counts.item() :] == -1).all()

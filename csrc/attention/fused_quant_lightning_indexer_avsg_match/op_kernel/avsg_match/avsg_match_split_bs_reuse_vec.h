@@ -426,7 +426,7 @@ private:
     __aicore__ inline void ProbeHashTable(LocalTensor<int32_t>& indices, LocalTensor<uint8_t> mask,
         LocalTensor<int32_t>& tokens, LocalTensor<int32_t>& state, TempBufferCursor cursor, int32_t count)
     {
-        static_assert(AvsgMatchTilingData::topk % AVSG_RECORD_LANES == 0);
+        // The host accepts only complete probe registers. Compacted insertions round up within that row.
         LocalTensor<int32_t> flags = cursor.Alloc<int32_t>(count);
         PipeBarrier<PIPE_V>();
         ProbeAvsgTable<mode>((__ubuf__ uint32_t*)indices.GetPhyAddr(), (__ubuf__ uint32_t*)flags.GetPhyAddr(),

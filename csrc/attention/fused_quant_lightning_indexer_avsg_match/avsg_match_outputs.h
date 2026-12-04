@@ -44,7 +44,7 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> prepare_avsg_m
 {
     using namespace avsg_match;
     TORCH_CHECK(SupportedDecodeAttrs(quant_mode, topk, mask_mode, cmp_ratio, selection_topk_block_size, clear_mtp_tail),
-                "supported attributes are quant_mode=1/3/5, topk=2048, mask_mode=3, cmp_ratio=1/4, "
+                "supported attributes are quant_mode=1/3/5, topk multiple of 64 in [64,8192], mask_mode=3, cmp_ratio=1/4, "
                 "selection_topk_block_size=1, clear_mtp_tail=True");
     TORCH_CHECK(cmp_residual_k.has_value() == (cmp_ratio == 4),
                 "cmp_residual_k is required for cmp_ratio=4 and must be None for cmp_ratio=1");
@@ -98,7 +98,7 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> prepare_avsg_m
     TORCH_CHECK(hot_block_table.dim() == 2 && hot_block_table.size(0) == batch,
                 "hot_block_table must have shape [B,hot_pages]");
     const int64_t hot_pages = hot_block_table.size(1);
-    TORCH_CHECK(SupportedDecodeShape(rows, batch, hot_pages, pageSize, seqused_q.has_value()),
+    TORCH_CHECK(SupportedDecodeShape(rows, batch, hot_pages, pageSize, seqused_q.has_value(), topk),
                 "unsupported row count or hot cache capacity (expected 2K/4K/8K/16K slots)");
     TORCH_CHECK(block_table.dim() == 2 && block_table.size(0) == batch &&
                 block_table.size(1) > 0 && block_table.size(1) <= kInvalidToken / pageSize &&
@@ -108,7 +108,7 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> prepare_avsg_m
                 "status must have shape [B,2*capacity]");
     TORCH_CHECK(key.size(0) <= (int64_t(INT32_MAX) + 1) / pageSize, "physical row IDs must fit int32");
     const auto maxUsed = MaxUsedQueries(k950UsableUbBytes, rows, block_table.size(1), hot_pages * pageSize,
-                                        quant_mode, heads, pageSize);
+                                        quant_mode, heads, pageSize, topk);
     TORCH_CHECK(maxUsed > 0 && (seqused_q || rows <= batch * maxUsed),
                 "950DT UB budget exceeded for this hot cache, full block table and query rows");
     for (auto* optional : {&seqused_q, &cmp_residual_k}) {

@@ -22,11 +22,11 @@ ge::graphStatus InferShape(gert::InferShapeContext* context)
     const auto* topk = attrs ? attrs->GetInt(avsg_match::TopK) : nullptr;
     const auto batch = keyLengths->GetDim(0);
     const auto boundaries = queryBoundaries->GetDim(0);
-    if (topk == nullptr || *topk != avsg_match::kTopK ||
+    if (topk == nullptr || !avsg_match::SupportedTopK(*topk) ||
         (batch >= 0 && boundaries >= 0 && boundaries != batch + 1)) {
         return ge::GRAPH_FAILED;
     }
-    const auto shapes = avsg_match::OutputShapes(query->GetDim(0), keyLengths->GetDim(0), *status);
+    const auto shapes = avsg_match::OutputShapes(query->GetDim(0), keyLengths->GetDim(0), *status, *topk);
     for (size_t i = 0; i < shapes.size(); ++i) {
         auto* output = context->GetOutputShape(i);
         if (output == nullptr) {

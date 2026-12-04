@@ -118,7 +118,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
                     OP_LOGE(context->GetNodeName(), "Optional lengths must be INT32 [B]."),
                     return ge::GRAPH_FAILED);
     }
-    OP_CHECK_IF(!SupportedDecodeShape(rows, batch, hotPages, pageSize, padded),
+    OP_CHECK_IF(!SupportedDecodeShape(rows, batch, hotPages, pageSize, padded, *topk),
                 OP_LOGE(context->GetNodeName(), "Invalid TND rows, batch size, page size or hot cache capacity."),
                 return ge::GRAPH_FAILED);
     const int64_t capacity = hotPages * pageSize;
@@ -167,7 +167,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
                     OP_LOGE(context->GetNodeName(), "status must be contiguous for in-place writes."),
                     return ge::GRAPH_FAILED);
     }
-    const auto expected = OutputShapes(rows, batch, shape(Status));
+    const auto expected = OutputShapes(rows, batch, shape(Status), *topk);
     for (size_t i = 0; i < expected.size(); ++i) {
         const auto* output = context->GetOutputShape(i);
         const auto* desc = context->GetOutputDesc(i);
@@ -191,7 +191,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     const uint32_t vectorCores = blocks * kVectorsPerCube;
     uint64_t ub = 0;
     platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ub);
-    const auto queries = MaxUsedQueries(ub, rows, fullPages, capacity, *quantMode, heads, pageSize);
+    const auto queries = MaxUsedQueries(ub, rows, fullPages, capacity, *quantMode, heads, pageSize, *topk);
     OP_CHECK_IF(ub > UINT32_MAX || ub % kUbBlock != 0 || queries == 0 || (!padded && rows > batch * queries),
                 OP_LOGE(context->GetNodeName(), "Per-core UB budget exceeded for the hot cache and query rows."),
                 return ge::GRAPH_FAILED);
@@ -204,7 +204,7 @@ ge::graphStatus Tile(gert::TilingContext* context)
     tile.set_gSize(heads);
     tile.set_s1Size(queries);
     tile.set_s2Size(maxLength);
-    tile.set_sparseCount(kTopK);
+    tile.set_sparseCount(*topk);
     tile.set_keyStride0(keyStride);
     tile.set_keyDequantScaleStride0(scaleStride);
     tile.set_usedCoreNum(blocks);
@@ -229,10 +229,10 @@ ge::graphStatus Tile(gert::TilingContext* context)
     // has at most one M tile per participating request (<= blocks), while
     // LongDecode assigns one score slab per Cube. A Cube can contribute to
     // at most two split M tiles: the first and last tiles of its interval.
-    const uint64_t idsBytes = uint64_t(rows) * kTopK * sizeof(int32_t);
+    const uint64_t idsBytes = uint64_t(rows) * (*topk) * sizeof(int32_t);
     const uint64_t scoreBytes = uint64_t(blocks) * kQueriesPerCubeTile *
                                 avsg_v2::AlignedScoreStride(maxLength) * sizeof(uint16_t);
-    const uint64_t ldElements = uint64_t(2) * blocks * kQueriesPerCubeTile * kTopK;
+    const uint64_t ldElements = uint64_t(2) * blocks * kQueriesPerCubeTile * (*topk);
     workspace[0] = platform.GetLibApiWorkSpaceSize() + idsBytes + scoreBytes +
                    ldElements * (sizeof(uint16_t) + sizeof(int32_t));
     tile.SaveToBuffer(raw->GetData(), raw->GetCapacity());

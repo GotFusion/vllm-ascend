@@ -1,6 +1,6 @@
 # Quantized Lightning Indexer V2 with AVSG KVMatch on Ascend 950
 
-The operator selects 2,048 tokens per query with quantized Lightning Indexer V2 and resolves them to persistent hot KV slots in one mixed Cube/Vector kernel launch. The caller applies the returned copy plan before consuming the slots. The kernel computes its schedule from the query prefix sums and used key lengths on device.
+The operator selects up to `topk` tokens per active query with quantized Lightning Indexer V2 and resolves them to persistent hot KV slots in one mixed Cube/Vector kernel launch. The caller applies the returned copy plan before consuming the slots. The kernel computes its schedule from the query prefix sums and used key lengths on device.
 
 For long decode workloads, Cube groups score contiguous key stripes of a request or produce shard-local top-k candidates for a final merge. The scheduler assigns one Vector core to update all query rows of each request. When that core also owns the final Q=1 row it can pass the selected IDs in its unified buffer (UB). The default Q=4 schedule publishes all four rows to device memory before Match starts. The hot-cache capacity counts resident KV slots per request.
 
@@ -33,7 +33,7 @@ Use tensors on the same device. The key and key scale can be views with spacing 
 | hot_block_table | int32 `[B,C/P]` | Physical destination page IDs for each request's hot KV pool |
 | status | int32 `[B,2*C]`, mutable | Two packed AVSG state words per persistent slot |
 
-Choose `quant_mode=1` for FP8 (default), `5` for MXFP4 or `3` for MXFP8. All three use `topk=2048`, `mask_mode=3`, `cmp_ratio=1` or `4`, `selection_topk_block_size=1` and `clear_mtp_tail=True`. At ratio 4, the index K, full source KV and hot KV must use the same compressed-row numbering. Each miss copies one such row.
+Choose `quant_mode=1` for FP8 (default), `5` for MXFP4 or `3` for MXFP8. The default `topk` is 2,048. Choose a multiple of 64 between 64 and 8,192 that fits the hot cache and the per-core UB budget. For example, with 32 heads, 128-token pages, 65,536 keys and one active query, 4,096 slots fit Top-K 4,096. At 8,192 slots, Top-K 8,192 would require 379,232 bytes for Match on a 950DT with 253,952 usable bytes. All three modes use `mask_mode=3`, `cmp_ratio=1` or `4`, `selection_topk_block_size=1` and `clear_mtp_tail=True`. At ratio 4, the index K, full source KV and hot KV must use the same compressed-row numbering. Each miss copies one such row.
 
 Use 16, 24, 32 or 64 query heads (H) and a power-of-two page size P from 16 to 1,024 tokens. Source and hot page tables use the same P. The per-core UB check includes both tables, so a smaller page can limit the usable history at a given hot capacity. Each request has 2,048, 4,096, 8,192 or 16,384 hot slots (C). Its active query count must satisfy `used_q * topk <= C` and fit the per-core UB budget. T must be positive. For example, four active queries fit an 8K cache at Top-K 2,048; two disjoint queries require at least 4K slots. The 64-head path exchanges indices through global memory to leave Vector scratch available for scoring.
 
@@ -41,9 +41,9 @@ The valid prefix must fit its block table and the 24-bit logical token field. Th
 
 | Output | Shape, all int32 | Meaning |
 |---|---|---|
-| slots | `[T,1,2048]` | Request-local logical hot slot per selected token |
+| slots | `[T,1,topk]` | Request-local logical hot slot per selected token |
 | hits | `[B]` | Total number of AVSG lookup hits across a request's Q rows |
-| mapping | `[T,1,2048,2]` | First `counts[t,0]` pairs are physical full-cache source and hot-cache destination row addresses |
+| mapping | `[T,1,topk,2]` | First `counts[t,0]` pairs are physical full-cache source and hot-cache destination row addresses |
 | counts | `[T,1]` | Number of KV rows to copy for each query |
 
 For example, use `hot_block_table[b,slot//P]*P + slot%P` to translate a returned slot to the hot physical row. Padding rows have slots and mapping filled with -1 and counts of zero. Empty requests produce zero hits and preserve their complete state. In a short prefix only visible keys can produce a slot. On invalid device sequence lengths, `hits` and `counts` are all `-1`, the operator preserves the request state, and the slots and mapping are undefined. Shape and dtype errors are reported before launch.

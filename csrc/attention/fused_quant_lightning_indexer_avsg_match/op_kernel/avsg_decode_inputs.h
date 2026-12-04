@@ -46,7 +46,7 @@ AVSG_DECODE_INLINE DecodeInputs InspectDecodeInputs(const Lengths& lengths, cons
     const uint32_t rows = shape.tSize / shape.bSize;
     if constexpr (PlainFp8 && kCacheHintOverride < 0) {
         disableKeyL2 = (shape.bSize == profiledBatch16 || shape.bSize == profiledBatch32) && (rows == 1 || rows == 4) &&
-                       shape.cmpRatio == 1 && shape.gSize == 32 && shape.blockSize == profiledPageSize &&
+                       shape.sparseCount == 2048 && shape.cmpRatio == 1 && shape.gSize == 32 && shape.blockSize == profiledPageSize &&
                        shape.keyStride0 == profiledPageSize * keyFeatures &&
                        shape.keyDequantScaleStride0 == profiledPageSize;
     }

@@ -16,9 +16,9 @@ enum Input : size_t {
 enum Attr : size_t { QuantMode, TopK, MaskMode, CmpRatio, SelectionBlockSize, ClearMtpTail, KeyStride, KeyScaleStride };
 constexpr size_t kNumOutputs = 5;
 
-inline std::array<gert::Shape, kNumOutputs> OutputShapes(int64_t rows, int64_t batch, const gert::Shape& status)
+inline std::array<gert::Shape, kNumOutputs> OutputShapes(int64_t rows, int64_t batch, const gert::Shape& status, int64_t topk)
 {
-    return {gert::Shape({rows, 1, kTopK}), gert::Shape({batch}), gert::Shape({rows, 1, kTopK, 2}),
+    return {gert::Shape({rows, 1, topk}), gert::Shape({batch}), gert::Shape({rows, 1, topk, 2}),
             gert::Shape({rows, 1}), status};
 }
 }  // namespace avsg_match

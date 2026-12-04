@@ -608,6 +608,37 @@ void CheckSmallHeadBudgets(RunCounts& count)
     }
 }
 
+void CheckTopKGeometry(RunCounts& count)
+{
+    using namespace avsg_match;
+    constexpr auto ub = k950UsableUbBytes;
+    for (const uint32_t topk : {64U, 192U, 256U, 320U, 1984U, 2048U, 2112U, 3072U, 4096U, 4864U}) {
+        const uint32_t capacity = topk <= 4096 ? 4096 : 8192;
+        CHECK(SupportedDecodeShape(1, 1, capacity / 1024, 1024, false, topk));
+        for (const auto mode : {kFp8, kMxFp8, kMxFp4}) {
+            CHECK(MaxUsedQueries(ub, 1, 512, capacity, mode, 32, 128, topk) == 1);
+        }
+        const auto rounded = (topk + 255) / 256 * 256;
+        const auto trunk = LdTrunkElements(ub, 1, topk);
+        // Five aligned index/score arrays and a radix gather share the LD arena.
+        CHECK(trunk >= rounded && trunk % 256 == 0);
+        CHECK(LdScratchBytes(trunk, topk) == 20 * rounded + kLdFixedBytes + 8 * trunk);
+        CHECK(LdScratchBytes(trunk, topk) + RowReservation(1, topk) <= ub);
+        CHECK(LdScratchBytes(trunk + 256, topk) + RowReservation(1, topk) > ub);
+        Shape s;
+        s.Add(2, 1, 65535);
+        s.Add(5, 0, 0);
+        s.Add(topk <= 320 ? 14 : 3, topk <= 320 ? 14 : 1, 32769);
+        Verify(s, MakeConfig(s, 32, 1, topk, 32, Q4Mode::ParallelRows), count);
+    }
+    CHECK(MaxUsedQueries(ub, 14, 64, 2048, kFp8, 32, 1024, 64) == kMaxQueryRows);
+    CHECK(!SupportedDecodeAttrs(kFp8, 65, 3, 1, 1, true));
+    CHECK(!SupportedDecodeShape(1, 1, 16, 128, false, 2112));
+    CHECK(MaxUsedQueries(ub, 1, 512, 8192, kFp8, 32, 128, 4928) == 0);
+    CHECK(ModeUbBudget(ub, 512, 8192, 1, kFp8, 32, 128, 8192).match == 379232);
+    CHECK(MaxUsedQueries(ub, 1, 512, 8192, kFp8, 32, 128, 8192) == 0);
+}
+
 void CheckDecodeCases(RunCounts& count)
 {
     for (uint32_t batch = 1; batch <= 8; ++batch) {
@@ -1040,6 +1071,7 @@ int main()
         CheckHotCacheShapes(count);
         CheckPageGeometry(count);
         CheckSmallHeadBudgets(count);
+        CheckTopKGeometry(count);
         CheckDecodeCases(count);
         CheckStripeCutoffs(count);
         CheckStripeShardAllocation();

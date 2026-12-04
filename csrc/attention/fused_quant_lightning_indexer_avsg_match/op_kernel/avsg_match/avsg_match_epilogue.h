@@ -16,7 +16,7 @@ namespace AvsgMatchNs {
 struct AvsgMatchTilingData {
     static constexpr int64_t selTopKBlockSize = 1;
     static constexpr int64_t headnum = 1;
-    static constexpr int64_t topk = 2048;
+    int64_t topk;
 
     int32_t pageSize;
     int32_t pageShift;
@@ -38,10 +38,10 @@ __aicore__ inline void RunAvsgMatch(
     AscendC::TPipe* pipe, GM_ADDR hotBlockTable, GM_ADDR status, GM_ADDR statusOut, GM_ADDR sparseIndices,
     GM_ADDR slots, GM_ADDR fullBlockTable, const avsg_v2::SequenceLengths<const __gm__ int32_t*>& lengths, uint32_t cmpRatio,
     GM_ADDR hits, GM_ADDR copyMapping, GM_ADDR copyCount,
-    uint32_t fullPagesPerRequest, int32_t pageSize, int32_t pageShift, uint32_t capacity, uint32_t ubBytes,
+    uint32_t fullPagesPerRequest, int32_t pageSize, int32_t pageShift, uint32_t topk, uint32_t capacity, uint32_t ubBytes,
     const uint8_t* requests, uint32_t count, avsg_fusion::LocalTopkRow* localRow)
 {
-    const AvsgMatchTilingData config{pageSize, pageShift, fullPagesPerRequest, capacity / pageSize,
+    const AvsgMatchTilingData config{topk, pageSize, pageShift, fullPagesPerRequest, capacity / pageSize,
                                      capacity, ubBytes};
     AvsgMatchSplitBsReuseVec match(pipe, &config, localRow);
     match.Init(hotBlockTable, status, statusOut, sparseIndices, slots, fullBlockTable, hits, copyMapping, copyCount);

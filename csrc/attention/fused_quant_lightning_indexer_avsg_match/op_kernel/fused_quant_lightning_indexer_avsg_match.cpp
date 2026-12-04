@@ -149,8 +149,8 @@ __aicore__ inline void RunQuantized(
             }
             AvsgMatchNs::RunAvsgMatch(&pipe, hotBlockTable, status, statusOut, sparseIndices, slots, fullBlockTable,
                                       lengths, shape.cmpRatio, hits, copyMapping, copyCount,
-                                      shape.maxBlockNumPerBatch, shape.blockSize, shape.blockShift, shape.capacity, shape.ubBytes,
-                                      local.requests, local.count, retained);
+                                      shape.maxBlockNumPerBatch, shape.blockSize, shape.blockShift, shape.sparseCount,
+                                      shape.capacity, shape.ubBytes, local.requests, local.count, retained);
         }
     }
 }
