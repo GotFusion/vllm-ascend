@@ -29,7 +29,7 @@ struct DecodeInputs {
 };
 
 // All MIX participants validate the same lengths before their first handshake.
-// Reuse each actual K read to select the FP8 Cube policy for the measured shapes.
+// Reuse each actual K read to select the FP8 Cube policy and guard MX single-pass key L2 bypass.
 template <bool PlainFp8, class Lengths, class Shape>
 AVSG_DECODE_INLINE DecodeInputs InspectDecodeInputs(const Lengths& lengths, const Shape& shape)
 {
@@ -37,6 +37,8 @@ AVSG_DECODE_INLINE DecodeInputs InspectDecodeInputs(const Lengths& lengths, cons
     constexpr uint32_t profiledKeys = 64 * 1024;
     constexpr uint32_t profiledBatch16 = 16, profiledBatch32 = 32;
     constexpr uint32_t profiledPageSize = 128, keyFeatures = 128;
+    constexpr uint32_t singlePassTopkBound = 6144;
+    constexpr uint32_t singlePassRowsSmallTopk = 4, singlePassRowsLargeTopk = 2;
     if (shape.bSize == 0 || lengths.Prefix(0) != 0 || (shape.cmpRatio != 1 && shape.cmpRatio != 4) ||
         (lengths.cmpResidualK != nullptr) != (shape.cmpRatio == 4)) {
         return {};
@@ -49,6 +51,9 @@ AVSG_DECODE_INLINE DecodeInputs InspectDecodeInputs(const Lengths& lengths, cons
                        shape.sparseCount == 2048 && shape.cmpRatio == 1 && shape.gSize == 32 && shape.blockSize == profiledPageSize &&
                        shape.keyStride0 == profiledPageSize * keyFeatures &&
                        shape.keyDequantScaleStride0 == profiledPageSize;
+    }
+    if constexpr (!PlainFp8 && kCacheHintOverride < 0) {
+        disableKeyL2 = true;
     }
     int32_t first = 0;
     for (uint32_t b = 0; b < shape.bSize; ++b) {
@@ -66,6 +71,11 @@ AVSG_DECODE_INLINE DecodeInputs InspectDecodeInputs(const Lengths& lengths, cons
         }
         if constexpr (PlainFp8 && kCacheHintOverride < 0) {
             disableKeyL2 = disableKeyL2 && keys == profiledKeys && span == rows && used == rows;
+        }
+        if constexpr (!PlainFp8 && kCacheHintOverride < 0) {
+            const uint32_t singlePassRows =
+                shape.sparseCount > singlePassTopkBound ? singlePassRowsLargeTopk : singlePassRowsSmallTopk;
+            disableKeyL2 = disableKeyL2 && used <= singlePassRows;
         }
         first = end;
     }

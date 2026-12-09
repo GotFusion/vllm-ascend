@@ -829,10 +829,12 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::Fixp(uint64_t qliV2S1GmOffset, uint6
             mm1ResUB_[(qliV2CubeRunInfo.loop % 2) * (UB_BANK_STRIDE / sizeof(QK_T))],
             cL0_[(l0BufIdx_ % L0_BUF_NUM) * l0cBufferOffset_], fixpipeParams);
 
-        fixpipeParams.subBlockId = 1;
-        Fixpipe<QK_T, CL0_T, QLIV2_CFG_ROW_MAJOR_UB>(
-            mm1ResUB_[(qliV2CubeRunInfo.loop % 2) * (UB_BANK_STRIDE / sizeof(QK_T))],
-            cL0_[(l0BufIdx_ % L0_BUF_NUM) * l0cBufferOffset_ + mSize / 2 * 16], fixpipeParams);
+        if (qliV2CubeRunInfo.actMBaseSize > qliV2CubeConstInfo.gSize) {
+            fixpipeParams.subBlockId = 1;
+            Fixpipe<QK_T, CL0_T, QLIV2_CFG_ROW_MAJOR_UB>(
+                mm1ResUB_[(qliV2CubeRunInfo.loop % 2) * (UB_BANK_STRIDE / sizeof(QK_T))],
+                cL0_[(l0BufIdx_ % L0_BUF_NUM) * l0cBufferOffset_ + mSize / 2 * 16], fixpipeParams);
+        }
 #else
         // A6(1:1)：bf16(MXFP4/HiFloat4)的L0C 256x128 -> UB 128x256；ping=bank0/1，pong=bank2/3
         // 拆两块：block0=L0C 前blockM行(bank0/2)，block1=L0C后blockM行(bank1/3)；块内行步进1K，块间 +256B

@@ -869,7 +869,7 @@ void CheckDecodeCacheHints()
         }
     };
     auto check = [](const Shape& shape, const Tiling& tile, bool expectedPlainFp8, bool valid = true,
-                    bool padding = false, bool residual = false) {
+                    bool padding = false, bool residual = false, bool expectedMx = true) {
         for (bool plainFp8 : {true, false}) {
             Lengths lengths{{shape.prefix.data(), shape.keys.data(), padding ? shape.used.data() : nullptr,
                              residual ? shape.residual.data() : nullptr}};
@@ -878,10 +878,11 @@ void CheckDecodeCacheHints()
             CHECK(policy.valid == valid);
 #if defined(AVSG_TEST_CACHE_HINT)
             (void)expectedPlainFp8;
+            (void)expectedMx;
             const bool disable = AVSG_TEST_CACHE_HINT == 1 || AVSG_TEST_CACHE_HINT == 3;
             static_assert(kDisableKeyScaleL2 == (AVSG_TEST_CACHE_HINT >= 2));
 #else
-            const bool disable = plainFp8 && expectedPlainFp8;
+            const bool disable = plainFp8 ? expectedPlainFp8 : expectedMx;
             static_assert(!kDisableKeyScaleL2);
 #endif
             CHECK(policy.disableKeyL2 == (valid && disable));
@@ -953,6 +954,22 @@ void CheckDecodeCacheHints()
     --tile.tSize;
     ragged.prefix[1] = 4; // Descending interval [4,3).
     check(ragged, tile, false, false, true);
+
+    // MX single-pass key L2 bypass boundaries: used <= 4 (topk <= 6144) or used <= 2 (topk > 6144).
+    shape = Uniform(8, 4, 65536);
+    check(shape, {8, 4, 32, 1, 32, 2048, 8192}, false, true, false, false, true);
+    shape = Uniform(8, 5, 65536);
+    check(shape, {8, 5, 40, 1, 32, 2048, 16384}, false, true, false, false, false);
+    shape = Uniform(2, 2, 8192);
+    check(shape, {2, 2, 4, 1, 32, 8192, 16384}, false, true, false, false, true);
+    shape = Uniform(2, 3, 8192);
+    check(shape, {2, 3, 6, 1, 32, 8192, 24576}, false, true, false, false, false);
+    Shape mixedMx;
+    mixedMx.Add(5, 1, 65536);
+    mixedMx.Add(5, 5, 65536);
+    check(mixedMx, {2, 5, 10, 1, 32, 2048, 16384}, false, true, true, false, false);
+    mixedMx.used[1] = 4;
+    check(mixedMx, {2, 5, 10, 1, 32, 2048, 16384}, false, true, true, false, true);
 }
 
 void CheckInvalidInputs()

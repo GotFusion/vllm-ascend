@@ -845,6 +845,56 @@ def test_original_partial_chunk_state(topk, lanes, record_property):
         record_property("original_partial_chunk", f"slots {tail}..{capacity - 1}: raw -1, fused/cpu {aged_empty}")
 
 
+@pytest.mark.parametrize("lanes", [1, 4])
+@pytest.mark.parametrize("quant_mode", QUANT_MODES)
+def test_tied_and_critical_scores(quant_mode, lanes):
+    batch, capacity, length = 2, 8192, 8192
+    case = Case(batch, lanes, capacity, length, steps=2, quant_mode=quant_mode)
+    pages = case.key.size(0)
+    idx = torch.arange(length)
+    mod8 = idx % 8
+    tail_mask = idx >= (length - lanes)
+    if quant_mode == MXFP4:
+        query_vals = torch.full((batch * lanes, HEADS, DIM // 2), 0x22, dtype=torch.uint8, device="npu")
+        vals = torch.where((idx % 2) == 0, torch.tensor(0x00, dtype=torch.uint8), torch.tensor(0xAA, dtype=torch.uint8))
+        vals = torch.where((mod8 == 1) | (mod8 == 2), torch.tensor(0x22, dtype=torch.uint8), vals)
+        vals = torch.where((mod8 == 0) | tail_mask, torch.tensor(0x44, dtype=torch.uint8), vals)
+        key_cpu = torch.empty((pages, PAGE, 1, DIM // 2), dtype=torch.uint8)
+        key_cpu[case.full_pages.long().reshape(-1)] = (
+            vals.view(1, length // PAGE, PAGE, 1, 1)
+            .expand(batch, -1, -1, 1, DIM // 2)
+            .reshape(pages, PAGE, 1, DIM // 2)
+        )
+    else:
+        query_vals = torch.ones((batch * lanes, HEADS, DIM), dtype=torch.float32).to(torch.float8_e4m3fn).npu()
+        vals = torch.where((idx % 2) == 0, torch.tensor(0.0), torch.tensor(-1.0))
+        vals = torch.where((mod8 == 1) | (mod8 == 2), torch.tensor(1.0), vals)
+        vals = torch.where((mod8 == 0) | tail_mask, torch.tensor(2.0), vals).to(torch.float8_e4m3fn)
+        key_cpu = torch.empty((pages, PAGE, 1, DIM), dtype=torch.float8_e4m3fn)
+        key_cpu[case.full_pages.long().reshape(-1)] = (
+            vals.view(1, length // PAGE, PAGE, 1, 1).expand(batch, -1, -1, 1, DIM).reshape(pages, PAGE, 1, DIM)
+        )
+
+    case.key = key_cpu.npu()
+    if quant_mode == FP8:
+        case.key_scale = torch.ones_like(case.key_scale)
+        case.query_scale = torch.ones_like(case.query_scale)
+    else:
+        case.key_scale = torch.full(case.key_scale.shape, E8M0_BIAS, dtype=torch.uint8).view(torch.float8_e8m0fnu).npu()
+        case.query_scale = (
+            torch.full(case.query_scale.shape, E8M0_BIAS, dtype=torch.uint8).view(torch.float8_e8m0fnu).npu()
+        )
+    case.weights = torch.ones_like(case.weights)
+    case.queries = [query_vals.clone() for _ in range(2)]
+
+    if not hasattr(torch.ops.custom, "npu_avsg_match"):
+        import_module("custom_ops")
+    memory = torch.full((batch * capacity,), -1, dtype=torch.long)
+    match_state = case.status.clone()
+    for query in case.queries:
+        check_step(case, query, memory, match_state=match_state)
+
+
 def benchmark():
     if not is_950():
         raise RuntimeError("A 950 device is required for NPU event timing")
