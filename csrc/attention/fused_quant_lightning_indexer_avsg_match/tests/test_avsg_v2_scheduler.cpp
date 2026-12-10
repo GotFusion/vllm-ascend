@@ -397,7 +397,10 @@ void CheckReductions(const Shape& s, const Config& cfg, const std::vector<CorePl
             expected.at(s.prefix[g.batch] + q) = 1;
         }
     }
+    bool anyReduction = false;
     for (uint32_t aiv = 0; aiv < aivs.size(); ++aiv) {
+        CHECK(aivs[aiv].hasAnyReduction == aivs.front().hasAnyReduction);
+        anyReduction |= aivs[aiv].reduction.enabled;
         const auto& ld = aivs[aiv].ld;
         const auto& r = aivs[aiv].reduction;
         CHECK(ld.isLdCoreEnable == (!stripe && r.enabled));
@@ -430,6 +433,7 @@ void CheckReductions(const Shape& s, const Config& cfg, const std::vector<CorePl
         }
     }
     CHECK(actual == expected);
+    CHECK(aivs.front().hasAnyReduction == anyReduction);
 }
 
 void CheckLiveRows(const std::vector<MatchPlan>& matches, const std::vector<CorePlan>& aivs,
@@ -694,7 +698,7 @@ void CheckDecodeCases(RunCounts& count)
 void CheckStripeCutoffs(RunCounts& count)
 {
     constexpr uint32_t topk = 2048, cores = 32, keys = 65536;
-    for (uint32_t batch : {1U, 2U, 4U, 8U, 16U, 32U}) {
+    for (uint32_t batch : {1U, 2U, 4U, 8U, 16U}) {
         const uint32_t keysPerShard = keys / (cores / batch);
         for (uint32_t rows : {1U, 4U}) {
             const auto s = Uniform(batch, rows, keys);
@@ -707,7 +711,7 @@ void CheckStripeCutoffs(RunCounts& count)
         }
     }
     // Raising the cost threshold must preserve eligibility and workspace constraints.
-    for (const auto& s : {Uniform(1, 1, 8192), Uniform(1, 5, keys), Uniform(cores + 1, 1, keys)}) {
+    for (const auto& s : {Uniform(1, 1, 2048), Uniform(1, 5, keys), Uniform(cores, 1, keys), Uniform(cores + 1, 1, keys)}) {
         auto cfg = MakeConfig(s, 32, 1, topk, cores, Q4Mode::ParallelRows);
         cfg.stripePolicy.topkMultiplier = 32;
         CHECK(Verify(s, cfg, count).front().tier == Tier::LongDecode);

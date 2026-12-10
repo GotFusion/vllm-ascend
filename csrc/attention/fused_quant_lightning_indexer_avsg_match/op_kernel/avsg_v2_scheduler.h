@@ -93,6 +93,7 @@ struct ReductionPlan {
 };
 struct CorePlan {
     Tier tier = Tier::LongDecode;
+    bool hasAnyReduction = false;
     SplitCoreInfo split;
     LdSplitCoreInfo ld;
     StripePlan stripe;
@@ -279,7 +280,7 @@ AVSG_SCHED_INLINE void AssignWeightedShards(uint32_t cubes, Work& w)
 AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
 {
     // Short prefixes and large batches can select an unsplit tier once that kernel is enabled.
-    if (!w.canStripe || w.maxKeys < 16U * 1024 || c.gSize == 64 || w.stripeCount == 0) {
+    if (!w.canStripe || w.maxKeys < 4U * 1024 || w.stripeCount >= c.aicNum || c.gSize == 64 || w.stripeCount == 0) {
         return false;
     }
     if (w.stripeCount < c.aicNum && !TryAssignUniformShards(c.aicNum, w)) {
@@ -325,6 +326,7 @@ AVSG_SCHED_INLINE void StripeSchedule(const Config& c, const Work& w, uint32_t c
                                       CorePlan& p, Visitor& visit)
 {
     p.tier = Tier::ScoreStripe;
+    p.hasAnyReduction = w.stripeCount != 0;
     uint32_t request = 0, firstCube = 0, nextAiv = 0;
     for (uint32_t b = 0; b < c.batch; ++b) {
         MatchPlan match{b, b % (2 * c.aicNum), 0};
@@ -476,6 +478,7 @@ AVSG_SCHED_INLINE uint32_t LongDecodeSchedule(const Config& c, const Lengths& le
         visit(match);
     }
     p.workspace.ldElements = uint64_t(slots) * base * c.topk;
+    p.hasAnyReduction = nextAiv != 0;
     return nextAiv;
 }
 
