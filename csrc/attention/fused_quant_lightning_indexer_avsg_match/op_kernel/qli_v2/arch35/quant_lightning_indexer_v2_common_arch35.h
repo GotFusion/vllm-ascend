@@ -158,6 +158,7 @@ struct ConstInfo : LIV2Common::ConstInfoCommon<LI_LAYOUT> {
     uint64_t kSeqSize = 0ULL;         // kv最大S长度
     uint64_t qSeqSize = 1ULL;         // q最大S长度
     uint32_t kCacheBlockSize = 0;     // PA场景的block size
+    uint32_t kCacheBlockShift = 0;    // log2(kCacheBlockSize) for power-of-2 PA indexing
     uint32_t maxBlockNumPerBatch = 0; // PA场景的最大单batch block number
     LI_LAYOUT outputLayout;           // 输出的格式
     bool attenMaskFlag = false;

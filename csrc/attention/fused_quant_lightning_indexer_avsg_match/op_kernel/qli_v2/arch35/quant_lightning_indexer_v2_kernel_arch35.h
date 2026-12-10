@@ -193,6 +193,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::InitTilingData(const QLIV2TilingDat
     qliV2KernelConstInfo.qSeqSize = tilingData->s1Size;
     qliV2KernelConstInfo.attenMaskFlag = (tilingData->sparseMode == 3);
     qliV2KernelConstInfo.kCacheBlockSize = tilingData->blockSize;
+    qliV2KernelConstInfo.kCacheBlockShift = tilingData->blockShift;
     qliV2KernelConstInfo.maxBlockNumPerBatch = tilingData->maxBlockNumPerBatch;
     qliV2KernelConstInfo.sparseCount = tilingData->sparseCount;
     qliV2KernelConstInfo.cmpRatio = tilingData->cmpRatio;
@@ -607,6 +608,9 @@ template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessDecode()
 {
     if ASCEND_IS_AIV {
+        if (!plan->hasAnyReduction) {
+            return;
+        }
         // FreeEventID drains the last MTE3 score/candidate writes on each active
         // producer. Every Vector lane enters this barrier, including idle producers.
         SyncAll();

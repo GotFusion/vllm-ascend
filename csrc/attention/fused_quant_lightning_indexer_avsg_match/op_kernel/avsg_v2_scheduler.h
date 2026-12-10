@@ -93,6 +93,7 @@ struct ReductionPlan {
 };
 struct CorePlan {
     Tier tier = Tier::LongDecode;
+    bool hasAnyReduction = false;
     SplitCoreInfo split;
     LdSplitCoreInfo ld;
     StripePlan stripe;
@@ -278,11 +279,12 @@ AVSG_SCHED_INLINE void AssignWeightedShards(uint32_t cubes, Work& w)
 // The tail stripe may be short. All starts are multiples of 16 physical pages.
 AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
 {
-    // Short prefixes and large batches can select an unsplit tier once that kernel is enabled.
-    if (!w.canStripe || w.maxKeys < 16U * 1024 || c.gSize == 64 || w.stripeCount == 0) {
+    // Use stripes only when at least one request can split across spare Cubes.
+    constexpr uint32_t minStripeKeys = 4U * 1024;
+    if (!w.canStripe || w.maxKeys < minStripeKeys || w.stripeCount >= c.aicNum || c.gSize == 64 || w.stripeCount == 0) {
         return false;
     }
-    if (w.stripeCount < c.aicNum && !TryAssignUniformShards(c.aicNum, w)) {
+    if (!TryAssignUniformShards(c.aicNum, w)) {
         AssignWeightedShards(c.aicNum, w);
     }
     // A tier applies to the whole batch. Match the measured shape on every
@@ -325,6 +327,7 @@ AVSG_SCHED_INLINE void StripeSchedule(const Config& c, const Work& w, uint32_t c
                                       CorePlan& p, Visitor& visit)
 {
     p.tier = Tier::ScoreStripe;
+    p.hasAnyReduction = w.stripeCount != 0;
     uint32_t request = 0, firstCube = 0, nextAiv = 0;
     for (uint32_t b = 0; b < c.batch; ++b) {
         MatchPlan match{b, b % (2 * c.aicNum), 0};
@@ -409,6 +412,7 @@ AVSG_SCHED_INLINE uint32_t LongDecodeSchedule(const Config& c, const Lengths& le
     uint64_t tilesBefore = 0;
     uint32_t firstCube = 0, slots = 0, nextAiv = 0;
     bool hasProducerSlot = false;
+    uint8_t cubeDirectNonRetained[kMaxCubes] = {};
     for (uint32_t b = 0; b < c.batch; ++b) {
         const uint32_t q = lengths.UsedQ(b), k = lengths.UsedK(b);
         MatchPlan match{b, b % (2 * c.aicNum), 0};
@@ -464,10 +468,12 @@ AVSG_SCHED_INLINE uint32_t LongDecodeSchedule(const Config& c, const Lengths& le
                 nextAiv += workers;
             } else if (q == 1) {
                 // The even Vector lane of this Cube produces the complete single row.
-                match.matchAiv = 2 * firstCube;
-                match.directProducer = true;
                 if (cuts.at[firstCube] == tilesBefore && cuts.at[firstCube + 1] == end) {
+                    match.matchAiv = 2 * firstCube;
+                    match.directProducer = true;
                     match.retainedRows = 1;
+                } else {
+                    match.matchAiv = 2 * firstCube + (cubeDirectNonRetained[firstCube]++ & 1U);
                 }
             }
             tilesBefore = end;
@@ -476,6 +482,7 @@ AVSG_SCHED_INLINE uint32_t LongDecodeSchedule(const Config& c, const Lengths& le
         visit(match);
     }
     p.workspace.ldElements = uint64_t(slots) * base * c.topk;
+    p.hasAnyReduction = nextAiv != 0;
     return nextAiv;
 }
 

@@ -496,6 +496,9 @@ def test_strided_pages_match_contiguous_outputs_and_state(batch, lanes, capacity
 
     baseline = replay(contiguous)
     layouts = [strided]
+    if quant_mode in (MXFP4, MXFP8):
+        # The fused loader selects a separate path when only K or only its MX scale has a page gap.
+        layouts.extend([(strided[0], contiguous[1]), (contiguous[0], strided[1])])
     if quant_mode == MXFP4:
         # Both Torch carriers represent the same packed bytes. The adapter doubles D and the K page stride for ACL.
         layouts.append((strided[0].view(torch.float4_e2m1fn_x2), strided[1]))

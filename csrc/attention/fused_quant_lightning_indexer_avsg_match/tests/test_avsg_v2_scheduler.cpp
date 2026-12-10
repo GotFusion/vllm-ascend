@@ -397,7 +397,10 @@ void CheckReductions(const Shape& s, const Config& cfg, const std::vector<CorePl
             expected.at(s.prefix[g.batch] + q) = 1;
         }
     }
+    bool anyReduction = false;
     for (uint32_t aiv = 0; aiv < aivs.size(); ++aiv) {
+        CHECK(aivs[aiv].hasAnyReduction == aivs.front().hasAnyReduction);
+        anyReduction |= aivs[aiv].reduction.enabled;
         const auto& ld = aivs[aiv].ld;
         const auto& r = aivs[aiv].reduction;
         CHECK(ld.isLdCoreEnable == (!stripe && r.enabled));
@@ -430,6 +433,7 @@ void CheckReductions(const Shape& s, const Config& cfg, const std::vector<CorePl
         }
     }
     CHECK(actual == expected);
+    CHECK(aivs.front().hasAnyReduction == anyReduction);
 }
 
 void CheckLiveRows(const std::vector<MatchPlan>& matches, const std::vector<CorePlan>& aivs,
@@ -702,15 +706,22 @@ void CheckStripeCutoffs(RunCounts& count)
             for (uint32_t multiplier : {0U, 2U, kDefaultStripeTopkMultiplier, 32U}) {
                 cfg.stripePolicy.topkMultiplier = multiplier;
                 const auto plans = Verify(s, cfg, count);
-                CHECK(plans.front().tier == (keysPerShard <= multiplier * topk ? Tier::ScoreStripe : Tier::LongDecode));
+                const bool split = batch < cores && keysPerShard <= multiplier * topk;
+                CHECK(plans.front().tier == (split ? Tier::ScoreStripe : Tier::LongDecode));
             }
         }
     }
     // Raising the cost threshold must preserve eligibility and workspace constraints.
-    for (const auto& s : {Uniform(1, 1, 8192), Uniform(1, 5, keys), Uniform(cores + 1, 1, keys)}) {
+    for (const auto& s : {Uniform(1, 1, 4095), Uniform(1, 5, keys), Uniform(cores + 1, 1, keys)}) {
         auto cfg = MakeConfig(s, 32, 1, topk, cores, Q4Mode::ParallelRows);
         cfg.stripePolicy.topkMultiplier = 32;
         CHECK(Verify(s, cfg, count).front().tier == Tier::LongDecode);
+    }
+    for (uint32_t batch : {cores - 1, cores, cores + 1}) {
+        const auto boundary = Uniform(batch, 1, 4096);
+        auto cfg = MakeConfig(boundary, 32, 1, topk, cores, Q4Mode::ParallelRows);
+        cfg.stripePolicy.topkMultiplier = 32;
+        CHECK(Verify(boundary, cfg, count).front().tier == (batch < cores ? Tier::ScoreStripe : Tier::LongDecode));
     }
     const auto s = Uniform(1, 1, keys);
     auto cfg = MakeConfig(s, 64, 1, topk, cores, Q4Mode::ParallelRows);
@@ -749,6 +760,24 @@ void CheckStripeShardAllocation()
     padded.Add(2, 1, 65536);
     padded.Add(1, 1, 65536);
     check(padded, 7, {3, 2, 2}); // Physical query spans and inactive requests do not add work.
+}
+
+void CheckSingleRowMatchLanes()
+{
+    constexpr uint32_t cores = 32;
+    for (uint32_t batch : {cores, 2 * cores}) {
+        const bool retained = batch == cores;
+        const auto shape = Uniform(batch, 1, retained ? 65536 : 8192);
+        const auto config = MakeConfig(shape, 32, 1, 2048, cores, Q4Mode::ParallelRows);
+        std::vector<MatchPlan> matches;
+        const auto plans = SimulateCores(shape, config, matches);
+        CHECK(plans.front().tier == Tier::LongDecode && !plans.front().hasAnyReduction);
+        for (const auto& match : matches) {
+            CHECK(match.retainedRows == (retained ? 1U : 0U));
+            CHECK(match.directProducer == retained);
+            CHECK(match.matchAiv == (retained ? 2 * match.batch : match.batch));
+        }
+    }
 }
 
 void CheckHead64Handoff()
@@ -805,7 +834,8 @@ void CheckQuantizedStripePolicy(RunCounts& count)
             auto cfg = MakeConfig(sample.shape, 32, 1, 2048, 32, sample.q4Mode);
             cfg.stripePolicy = plainFp8 ? QuantizedStripePolicy<true>() : QuantizedStripePolicy<false>();
 #if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
-            const bool expectStripe = sample.longestStripe <= AVSG_TEST_STRIPE_TOPK_MULTIPLIER * cfg.topk;
+            const bool expectStripe = cfg.batch < cfg.aicNum &&
+                                      sample.longestStripe <= AVSG_TEST_STRIPE_TOPK_MULTIPLIER * cfg.topk;
 #else
             const bool expectStripe = plainFp8 ? sample.expectedFp8 == Tier::ScoreStripe : sample.longestStripe <= 8192;
 #endif
@@ -1092,6 +1122,7 @@ int main()
         CheckDecodeCases(count);
         CheckStripeCutoffs(count);
         CheckStripeShardAllocation();
+        CheckSingleRowMatchLanes();
         CheckHead64Handoff();
         CheckQuantizedStripePolicy(count);
         CheckDecodeCacheHints();
