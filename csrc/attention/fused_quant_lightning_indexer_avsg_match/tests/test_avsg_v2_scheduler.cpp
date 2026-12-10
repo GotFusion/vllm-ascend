@@ -397,7 +397,10 @@ void CheckReductions(const Shape& s, const Config& cfg, const std::vector<CorePl
             expected.at(s.prefix[g.batch] + q) = 1;
         }
     }
+    bool anyReduction = false;
     for (uint32_t aiv = 0; aiv < aivs.size(); ++aiv) {
+        CHECK(aivs[aiv].hasAnyReduction == aivs.front().hasAnyReduction);
+        anyReduction |= aivs[aiv].reduction.enabled;
         const auto& ld = aivs[aiv].ld;
         const auto& r = aivs[aiv].reduction;
         CHECK(ld.isLdCoreEnable == (!stripe && r.enabled));
@@ -430,6 +433,7 @@ void CheckReductions(const Shape& s, const Config& cfg, const std::vector<CorePl
         }
     }
     CHECK(actual == expected);
+    CHECK(aivs.front().hasAnyReduction == anyReduction);
 }
 
 void CheckLiveRows(const std::vector<MatchPlan>& matches, const std::vector<CorePlan>& aivs,
