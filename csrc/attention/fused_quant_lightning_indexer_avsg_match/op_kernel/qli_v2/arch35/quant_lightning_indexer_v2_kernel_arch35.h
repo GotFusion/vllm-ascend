@@ -380,6 +380,9 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
         if constexpr (IS_MX || IS_HIFLOAT4) {
             mxQueryScaleGmBf16.SetGlobalBuffer((__gm__ bfloat16_t*)queryScale);
             mxKeyScaleGmBf16.SetGlobalBuffer((__gm__ bfloat16_t*)keyScale);
+            if (disableKeyL2) {
+                mxKeyScaleGmBf16.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+            }
             matmulService.InitMm1GlobalTensor(blockTableGm, keyGm, queryGm, mxKeyScaleGmBf16, mxQueryScaleGmBf16);
         } else {
             matmulService.InitMm1GlobalTensor(blockTableGm, keyGm, queryGm);
