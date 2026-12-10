@@ -181,6 +181,8 @@ private:
     static constexpr bool IS_MX = QLIV2T::isMx;
     static constexpr bool IS_MXFP4 = QLIV2T::isMxFp4;
     static constexpr bool IS_HIFLOAT4 = QLIV2T::isHiFloat4;
+    static constexpr uint32_t Q4_QUERY_ROWS = 4;
+    static constexpr uint64_t MXFP4_Q4_PREFETCH_TOKENS = 256;
 };
 
 template <typename QLIV2T>
@@ -385,7 +387,9 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ComputeMm1(const QLIV2Common::RunInf
                     s2LoopLimit = qliV2CubeRunInfo.actS2Size;
                 }
                 uint64_t s2TotalRemainNum = s2LoopLimit - s2GmBaseOffset;
-                uint64_t s2L1LoadSize = (s2TotalRemainNum < s2BasicBlock_) ? s2TotalRemainNum : s2BasicBlock_;
+                const bool isMxFp4Q4 = IS_MXFP4 && qliV2CubeRunInfo.actS1Size == Q4_QUERY_ROWS;
+                const uint64_t prefetchLimit = isMxFp4Q4 ? MXFP4_Q4_PREFETCH_TOKENS : s2BasicBlock_;
+                const uint64_t s2L1LoadSize = (s2TotalRemainNum < prefetchLimit) ? s2TotalRemainNum : prefetchLimit;
                 if (PAGE_ATTENTION) {
                     if constexpr (IS_HIFLOAT4) {
                         KeyNd2NzForPAHif4(s2L1LoadSize, s2GmBaseOffset + qliV2S2GmOffset, qliV2CubeRunInfo);
