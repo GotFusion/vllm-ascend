@@ -62,6 +62,8 @@ public:
     static constexpr uint32_t QLIV2_M_MTE1_EVENT = EVENT_ID3;
 
     static constexpr uint32_t MTE2_MTE1_EVENT = EVENT_ID2;
+    static constexpr uint32_t QLIV2_KEY_MTE2_MTE1_EVENT = EVENT_ID2;
+    static constexpr uint32_t QLIV2_QUERY_MTE2_MTE1_EVENT = EVENT_ID5;
     static constexpr uint32_t MTE1_M_EVENT = EVENT_ID2;
     static constexpr uint32_t QLIV2_FIX_M_EVENT = EVENT_ID2;
     static constexpr uint32_t M_FIX_EVENT = EVENT_ID3;
@@ -111,6 +113,8 @@ protected:
                                           const QLIV2Common::RunInfo& qliV2CubeRunInfo);
     __aicore__ inline void LoadKScaleToL1(uint64_t s2L1RealSize, uint64_t qliV2S2GmOffset,
                                           const QLIV2Common::RunInfo& qliV2CubeRunInfo);
+    __aicore__ inline void LoadKeyAndScaleToL1(uint64_t slot, uint64_t s2L1LoadSize, uint64_t s2GmOffset,
+                                               const QLIV2Common::RunInfo& qliV2CubeRunInfo);
     __aicore__ inline void QueryND2NzHif4(uint64_t s1gL1RealSize, uint64_t qliV2S1GmOffset,
                                           const QLIV2Common::RunInfo& qliV2CubeRunInfo);
     __aicore__ inline void KeyNd2NzHif4(uint64_t s2L1RealSize, uint64_t qliV2S2GmOffset,
@@ -158,10 +162,14 @@ protected:
     uint64_t qliV2QueryMte2BufferIndex = 0;
     uint64_t qliV2QueryMte1BufferIndex = 0;
     uint64_t l0BufIdx_ = 0;
+    uint64_t keyBufNum_ = KEY_BUF_NUM;
 
     bool isKeyCacheValid_ = false; // L1中是否有可复用的数据
     uint64_t keyGmStart_ = 0;      // L1数据对应的GM S2偏移
     uint64_t keyLoadedSize_ = 0;   // L1中实际加载的S2元素数量
+    bool isPrefetchPending_ = false;
+    uint64_t prefetchGmStart_ = 0;
+    uint64_t prefetchLoadedSize_ = 0;
     uint64_t s2BasicBlock_ = 128;
     uint64_t qkHeadDim_ = 128; // Q/K单行GM搬入宽度；MXFP4/HiFloat4为打包后的headDim/2，其他场景为headDim
     uint64_t scaleHeadDim_ = 4;           // MX scale单行元素数，即headDim/32，MXFP8/MXFP4共用
@@ -187,8 +195,10 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::InitParams(const ConstInfo& constInf
     qliV2CubeConstInfo = constInfo;
     if constexpr (IS_HIFLOAT4) {
         s2BasicBlock_ = 128;
+        keyBufNum_ = KEY_BUF_NUM;
     } else {
-        s2BasicBlock_ = (qliV2CubeConstInfo.maxSeqlenQ <= 4 && qliV2CubeConstInfo.maxSeqlenQ >= 0) ? 256 : 128;
+        s2BasicBlock_ = 1024;
+        keyBufNum_ = 2;
     }
     qkHeadDim_ = qliV2CubeConstInfo.headDim;
     if constexpr (IS_MXFP4) {
@@ -197,7 +207,7 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::InitParams(const ConstInfo& constInf
         qkHeadDim_ = qliV2CubeConstInfo.headDim / HIFLOAT4_TWO;
     }
     scaleHeadDim_ = qliV2CubeConstInfo.headDim / MX_SCALE_GROUP_SIZE;
-    keyBufferOffset_ = s2BasicBlock_ * D_BASIC_BLOCK;
+    keyBufferOffset_ = IS_HIFLOAT4 ? (s2BasicBlock_ * D_BASIC_BLOCK) : (s2BasicBlock_ * qkHeadDim_);
     queryBufferOffset_ = qliV2CubeConstInfo.mBaseSizeMax * D_BASIC_BLOCK;
     l0abBufferOffset_ = qliV2CubeConstInfo.mBaseSizeMax * D_BASIC_BLOCK_L0;
     l0cBufferOffset_ = qliV2CubeConstInfo.mBaseSizeMax * S2_BASIC_BLOCK_L0;
@@ -219,12 +229,12 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::InitBuffers(TPipe* pipe)
     mm1ResUB_ = bufUB_.Get<QK_T>();
     pipe->InitBuffer(bufQL1_, QUERY_BUF_NUM * qliV2CubeConstInfo.mBaseSizeMax * D_BASIC_BLOCK * sizeof(Q_T));
     queryL1_ = bufQL1_.Get<Q_T>();
-    pipe->InitBuffer(bufKeyL1_, KEY_BUF_NUM * keyBufferOffset_ * sizeof(K_T));
+    pipe->InitBuffer(bufKeyL1_, keyBufNum_ * keyBufferOffset_ * sizeof(K_T));
     keyL1_ = bufKeyL1_.Get<K_T>();
     if constexpr (IS_MX || IS_HIFLOAT4) {
         pipe->InitBuffer(bufQScaleL1_, QUERY_BUF_NUM * queryScaleBufferOffset * sizeof(SCALE_T));
         queryScaleL1_ = bufQScaleL1_.Get<SCALE_T>();
-        pipe->InitBuffer(bufKeyScaleL1_, KEY_BUF_NUM * keyScaleBufferOffset_ * sizeof(SCALE_T));
+        pipe->InitBuffer(bufKeyScaleL1_, keyBufNum_ * keyScaleBufferOffset_ * sizeof(SCALE_T));
         keyScaleL1_ = bufKeyScaleL1_.Get<SCALE_T>();
     }
 
@@ -367,50 +377,42 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ComputeMm1(const QLIV2Common::RunInf
             SetFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
             keyL1BufIdx_++;
         }
-    } else if (s2BasicBlock_ == 256) {
+    } else if (s2BasicBlock_ >= 256) {
+        uint64_t s2LoopLimit = (static_cast<uint64_t>(qliV2CubeRunInfo.s2LoopEnd) + 1) * qliV2CubeConstInfo.s2BaseSize;
+        if (s2LoopLimit > qliV2CubeRunInfo.actS2Size) {
+            s2LoopLimit = qliV2CubeRunInfo.actS2Size;
+        }
         // 第一个s2循环 keycache置为false
         if (qliV2CubeRunInfo.isFirstS2InnerLoop) {
             isKeyCacheValid_ = false;
+            isPrefetchPending_ = false;
         }
         for (uint64_t qliV2S2GmOffset = 0; qliV2S2GmOffset < s2ProcessSize; qliV2S2GmOffset += s2BasicBlock_) {
             // 缓存命中不需要进行key的搬运
             bool keyCacheHit = isKeyCacheValid_ && (s2GmBaseOffset >= keyGmStart_) &&
                                (s2GmBaseOffset + s2ProcessSize <= keyGmStart_ + keyLoadedSize_);
+            bool needPrefetchNext = false;
             if (!keyCacheHit) {
-                WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
-                // 缓存未命中，需要从GM搬到L1 min（256, 剩余s2）
-                uint64_t s2TotalRemainNum = qliV2CubeRunInfo.actS2Size - s2GmBaseOffset;
-                uint64_t s2L1LoadSize = (s2TotalRemainNum < s2BasicBlock_) ? s2TotalRemainNum : s2BasicBlock_;
-                if (PAGE_ATTENTION) {
-                    if constexpr (IS_HIFLOAT4) {
-                        KeyNd2NzForPAHif4(s2L1LoadSize, s2GmBaseOffset + qliV2S2GmOffset, qliV2CubeRunInfo);
-                    } else {
-                        KeyNd2NzForPA(s2L1LoadSize, s2GmBaseOffset + qliV2S2GmOffset, qliV2CubeRunInfo);
-                    }
-                    if constexpr (IS_MX) {
-                        LoadKScaleToL1(s2L1LoadSize, s2GmBaseOffset + qliV2S2GmOffset, qliV2CubeRunInfo);
-                    } else if constexpr (IS_HIFLOAT4) {
-                        LoadKScaleToL1Hif4(s2L1LoadSize, s2GmBaseOffset + qliV2S2GmOffset, qliV2CubeRunInfo);
-                    }
+                const uint64_t curSlot = keyL1BufIdx_ % keyBufNum_;
+                if (isPrefetchPending_) {
+                    WaitFlag<HardEvent::MTE2_MTE1>(QLIV2_KEY_MTE2_MTE1_EVENT + curSlot);
+                    keyGmStart_ = prefetchGmStart_;
+                    keyLoadedSize_ = prefetchLoadedSize_;
+                    isPrefetchPending_ = false;
+                    isKeyCacheValid_ = true;
                 } else {
-                    if constexpr (IS_HIFLOAT4) {
-                        KeyNd2NzHif4(s2L1LoadSize, qliV2S2GmOffset, qliV2CubeRunInfo);
-                    } else {
-                        KeyNd2Nz(s2L1LoadSize, qliV2S2GmOffset, qliV2CubeRunInfo);
-                    }
-                    if constexpr (IS_MX) {
-                        LoadKScaleToL1(s2L1LoadSize, qliV2S2GmOffset, qliV2CubeRunInfo);
-                    } else if constexpr (IS_HIFLOAT4) {
-                        LoadKScaleToL1Hif4(s2L1LoadSize, qliV2S2GmOffset, qliV2CubeRunInfo);
-                    }
+                    WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + curSlot);
+                    // Cold-start first tile capped at 256 tokens so short sequences avoid startup inflation.
+                    uint64_t remain = s2LoopLimit - s2GmBaseOffset;
+                    uint64_t firstLoadSize = remain < 256 ? remain : 256;
+                    LoadKeyAndScaleToL1(curSlot, firstLoadSize, s2GmBaseOffset, qliV2CubeRunInfo);
+                    SetFlag<HardEvent::MTE2_MTE1>(QLIV2_KEY_MTE2_MTE1_EVENT + curSlot);
+                    WaitFlag<HardEvent::MTE2_MTE1>(QLIV2_KEY_MTE2_MTE1_EVENT + curSlot);
+                    isKeyCacheValid_ = true;
+                    keyGmStart_ = s2GmBaseOffset;
+                    keyLoadedSize_ = firstLoadSize;
                 }
-
-                SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
-                WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
-
-                isKeyCacheValid_ = true;
-                keyGmStart_ = s2GmBaseOffset;
-                keyLoadedSize_ = s2L1LoadSize;
+                needPrefetchNext = (keyGmStart_ + keyLoadedSize_ < s2LoopLimit);
             }
             uint64_t l1S2Offset = s2GmBaseOffset - keyGmStart_;
             uint64_t l1TotalSize = keyLoadedSize_;
@@ -437,12 +439,25 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ComputeMm1(const QLIV2Common::RunInf
                     } else if constexpr (IS_HIFLOAT4) {
                         LoadQScaleToL1Hif4(s1gL1RealSize, qliV2S1GmOffset, qliV2CubeRunInfo);
                     }
-                    SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
-                    WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
+                    SetFlag<HardEvent::MTE2_MTE1>(QLIV2_QUERY_MTE2_MTE1_EVENT);
+                    WaitFlag<HardEvent::MTE2_MTE1>(QLIV2_QUERY_MTE2_MTE1_EVENT);
                 } else {
                     qliV2QueryMte1BufferIndex =
                         qliV2QueryMte2BufferIndex -
                         (CeilDiv(s1gProcessSize, qliV2CubeConstInfo.mBaseSizeMax) - 1 - (qliV2S1GmOffset > 0));
+                }
+                if (needPrefetchNext) {
+                    const uint64_t nextStart = keyGmStart_ + keyLoadedSize_;
+                    const uint64_t nextRemain = s2LoopLimit - nextStart;
+                    const uint64_t nextLoadSize = nextRemain < s2BasicBlock_ ? nextRemain : s2BasicBlock_;
+                    const uint64_t nextSlot = (keyL1BufIdx_ + 1) % keyBufNum_;
+                    WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + nextSlot);
+                    LoadKeyAndScaleToL1(nextSlot, nextLoadSize, nextStart, qliV2CubeRunInfo);
+                    SetFlag<HardEvent::MTE2_MTE1>(QLIV2_KEY_MTE2_MTE1_EVENT + nextSlot);
+                    isPrefetchPending_ = true;
+                    prefetchGmStart_ = nextStart;
+                    prefetchLoadedSize_ = nextLoadSize;
+                    needPrefetchNext = false;
                 }
                 uint64_t s2Boundry = l1S2Offset + s2ProcessSize;
                 for (uint64_t s2L1Offset = l1S2Offset; s2L1Offset < s2Boundry; s2L1Offset += S2_BASIC_BLOCK_L0) {
@@ -483,7 +498,7 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::ComputeMm1(const QLIV2Common::RunInf
             }
             bool l1FullyUsed = (s2GmBaseOffset + s2ProcessSize >= keyGmStart_ + keyLoadedSize_);
             if (l1FullyUsed || qliV2CubeRunInfo.isLastS2InnerLoop) {
-                SetFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % KEY_BUF_NUM);
+                SetFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + keyL1BufIdx_ % keyBufNum_);
                 keyL1BufIdx_++;
                 isKeyCacheValid_ = false;
             }
@@ -547,6 +562,154 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::KeyNd2NzForPA(uint64_t s2L1RealSize,
                  keyGm_[keyGmOffset], nd2nzPara);
 
         s2L1Offset += s2Mte2Size;
+    }
+}
+
+template <typename QLIV2T>
+__aicore__ inline void QLIV2Matmul<QLIV2T>::LoadKeyAndScaleToL1(uint64_t slot, uint64_t s2L1LoadSize,
+                                                                  uint64_t s2GmOffset,
+                                                                  const QLIV2Common::RunInfo& qliV2CubeRunInfo)
+{
+    if (s2L1LoadSize == 0) {
+        return;
+    }
+    if constexpr (PAGE_ATTENTION && !IS_HIFLOAT4) {
+        constexpr uint32_t kMaxChunkPages = 65;
+        uint32_t physBlks[kMaxChunkPages];
+        uint32_t pageBlkOffs[kMaxChunkPages];
+        uint32_t pageToks[kMaxChunkPages];
+        uint32_t pageCount = 0;
+
+        const uint32_t blockSize = qliV2CubeConstInfo.kCacheBlockSize;
+        const uint32_t blockShift = qliV2CubeConstInfo.kCacheBlockShift;
+        const uint32_t blockMask = blockSize - 1U;
+        const bool pow2 = (blockSize & blockMask) == 0;
+        const uint64_t rowBase =
+            static_cast<uint64_t>(qliV2CubeRunInfo.bIdx) * qliV2CubeConstInfo.maxBlockNumPerBatch;
+
+        uint64_t tok = 0;
+        while (tok < s2L1LoadSize) {
+            const uint64_t absTok = s2GmOffset + tok;
+            const uint32_t blkId = pow2 ? static_cast<uint32_t>(absTok >> blockShift)
+                                        : static_cast<uint32_t>(absTok / blockSize);
+            const uint32_t blkOff = pow2 ? static_cast<uint32_t>(absTok & blockMask)
+                                         : static_cast<uint32_t>(absTok % blockSize);
+            uint32_t chunkToks = static_cast<uint32_t>(s2L1LoadSize - tok);
+            if (blkOff + chunkToks > blockSize) {
+                chunkToks = blockSize - blkOff;
+            }
+            physBlks[pageCount] = static_cast<uint32_t>(blkTableGm_.GetValue(rowBase + blkId));
+            pageBlkOffs[pageCount] = blkOff;
+            pageToks[pageCount] = chunkToks;
+            ++pageCount;
+            tok += chunkToks;
+        }
+
+        const uint64_t dstNzC0Stride = CeilAlign(s2L1LoadSize, static_cast<uint64_t>(BLOCK_CUBE));
+        const bool keyCompact =
+            (qliV2CubeConstInfo.keyStride0 == static_cast<uint64_t>(blockSize) * qkHeadDim_);
+        uint64_t l1Off = 0;
+        uint32_t i = 0;
+        while (i < pageCount) {
+            const uint32_t phys0 = physBlks[i];
+            const uint32_t blkOff0 = pageBlkOffs[i];
+            uint32_t runToks = pageToks[i];
+            uint32_t j = i + 1;
+            if (keyCompact && blkOff0 + runToks == blockSize) {
+                while (j < pageCount && pageBlkOffs[j] == 0 && physBlks[j] == phys0 + (j - i)) {
+                    runToks += pageToks[j];
+                    const bool fullPage = (pageToks[j] == blockSize);
+                    ++j;
+                    if (!fullPage) {
+                        break;
+                    }
+                }
+            }
+            const uint64_t keyGmOffset = static_cast<uint64_t>(phys0) * qliV2CubeConstInfo.keyStride0 +
+                                         static_cast<uint64_t>(blkOff0) * qkHeadDim_;
+            Nd2NzParams nd2nzPara;
+            nd2nzPara.ndNum = 1;
+            nd2nzPara.nValue = runToks;
+            nd2nzPara.dValue = qkHeadDim_;
+            nd2nzPara.srcDValue = qkHeadDim_;
+            nd2nzPara.dstNzC0Stride = dstNzC0Stride;
+            nd2nzPara.dstNzNStride = 1;
+            nd2nzPara.srcNdMatrixStride = 0;
+            nd2nzPara.dstNzMatrixStride = 0;
+            DataCopy(keyL1_[slot * keyBufferOffset_ + l1Off * FP8_BLOCK_CUBE], keyGm_[keyGmOffset], nd2nzPara);
+            l1Off += runToks;
+            i = j;
+        }
+
+        if constexpr (IS_MX) {
+            const uint64_t scaleOffsetInBuf = slot * keyScaleBufferOffset_;
+            LocalTensor<bfloat16_t> scaleL1 = keyScaleL1_[scaleOffsetInBuf].template ReinterpretCast<bfloat16_t>();
+            const uint32_t scalePerToken = scaleHeadDim_;
+            const bool scaleCompact = (qliV2CubeConstInfo.keyDequantScaleStride0 ==
+                                       static_cast<uint64_t>(blockSize) * scalePerToken);
+            uint64_t scaleL1Off = 0;
+            uint32_t si = 0;
+            while (si < pageCount) {
+                const uint32_t phys0 = physBlks[si];
+                const uint32_t blkOff0 = pageBlkOffs[si];
+                uint32_t runToks = pageToks[si];
+                uint32_t sj = si + 1;
+                if (scaleCompact && blkOff0 + runToks == blockSize) {
+                    while (sj < pageCount && pageBlkOffs[sj] == 0 && physBlks[sj] == phys0 + (sj - si)) {
+                        runToks += pageToks[sj];
+                        const bool fullPage = (pageToks[sj] == blockSize);
+                        ++sj;
+                        if (!fullPage) {
+                            break;
+                        }
+                    }
+                }
+                const uint64_t gmOffset = static_cast<uint64_t>(phys0) * qliV2CubeConstInfo.keyDequantScaleStride0 +
+                                          static_cast<uint64_t>(blkOff0) * scalePerToken;
+                Dn2NzParams dn2Nzparam;
+                dn2Nzparam.dnNum = 1;
+                dn2Nzparam.nValue = scalePerToken / FP8_TWO;
+                dn2Nzparam.dValue = runToks;
+                dn2Nzparam.srcDnMatrixStride = 0;
+                dn2Nzparam.srcDValue = scalePerToken / FP8_TWO;
+                dn2Nzparam.dstNzC0Stride = scalePerToken / FP8_TWO;
+                dn2Nzparam.dstNzNStride = 1;
+                dn2Nzparam.dstNzMatrixStride = 0;
+                DataCopy(scaleL1[scaleL1Off * scalePerToken / FP8_TWO], mxKeyScaleGmBf16_[gmOffset / FP8_TWO],
+                         dn2Nzparam);
+                scaleL1Off += runToks;
+                si = sj;
+            }
+        }
+    } else {
+        const uint64_t relOffset = s2GmOffset - static_cast<uint64_t>(qliV2CubeRunInfo.s2Idx) * qliV2CubeConstInfo.s2BaseSize;
+        Nd2NzParams nd2nzPara;
+        nd2nzPara.ndNum = 1;
+        nd2nzPara.nValue = s2L1LoadSize;
+        nd2nzPara.dValue = qkHeadDim_;
+        nd2nzPara.srcDValue = qkHeadDim_;
+        nd2nzPara.dstNzC0Stride = CeilAlign(s2L1LoadSize, static_cast<uint64_t>(BLOCK_CUBE));
+        nd2nzPara.dstNzNStride = 1;
+        nd2nzPara.srcNdMatrixStride = 0;
+        nd2nzPara.dstNzMatrixStride = 0;
+        DataCopy(keyL1_[slot * keyBufferOffset_],
+                 keyGm_[qliV2CubeRunInfo.tensorKeyOffset + relOffset * qkHeadDim_], nd2nzPara);
+        if constexpr (IS_MX) {
+            const uint64_t scaleOffsetInBuf = slot * keyScaleBufferOffset_;
+            LocalTensor<bfloat16_t> scaleL1 = keyScaleL1_[scaleOffsetInBuf].template ReinterpretCast<bfloat16_t>();
+            const uint32_t scalePerToken = scaleHeadDim_;
+            Dn2NzParams dn2Nzparam;
+            dn2Nzparam.dnNum = 1;
+            dn2Nzparam.nValue = scalePerToken / FP8_TWO;
+            dn2Nzparam.dValue = s2L1LoadSize;
+            dn2Nzparam.srcDnMatrixStride = 0;
+            dn2Nzparam.srcDValue = scalePerToken / FP8_TWO;
+            dn2Nzparam.dstNzC0Stride = scalePerToken / FP8_TWO;
+            dn2Nzparam.dstNzNStride = 1;
+            dn2Nzparam.dstNzMatrixStride = 0;
+            const uint64_t gmOffset = qliV2CubeRunInfo.tensorKeyScaleOffset + relOffset * scalePerToken;
+            DataCopy(scaleL1, mxKeyScaleGmBf16_[gmOffset / FP8_TWO], dn2Nzparam);
+        }
     }
 }
 
@@ -711,8 +874,8 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::LoadKeyToL0b(uint64_t s2L1Offset, ui
         loadDataMxParams.srcStride = loadDataMxParams.yStep;
         loadDataMxParams.dstStride = loadDataMxParams.yStep;
 
-        uint64_t keyDataOffsetInBuf = (keyL1BufIdx_ % KEY_BUF_NUM) * keyBufferOffset_;
-        uint64_t keyScaleOffsetInBuf = (keyL1BufIdx_ % KEY_BUF_NUM) * keyScaleBufferOffset_;
+        uint64_t keyDataOffsetInBuf = (keyL1BufIdx_ % keyBufNum_) * keyBufferOffset_;
+        uint64_t keyScaleOffsetInBuf = (keyL1BufIdx_ % keyBufNum_) * keyScaleBufferOffset_;
         LocalTensor<L0_K_T> keyL0Tensor = keyL0_[(l0BufIdx_ % L0_BUF_NUM) * KEY_L0_BUFFER_OFFSET];
         LocalTensor<fp8_e8m0_t> keyScaleL1Tensor =
             keyScaleL1_[keyScaleOffsetInBuf].template ReinterpretCast<fp8_e8m0_t>();
@@ -728,7 +891,7 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::LoadKeyToL0b(uint64_t s2L1Offset, ui
         LoadKeyToL0bHif4(s2L1Offset, s2L1RealSize, s2L0RealSize, qliV2CubeRunInfo);
     } else {
         LoadData(keyL0_[(l0BufIdx_ % L0_BUF_NUM) * KEY_L0_BUFFER_OFFSET],
-                 keyL1_[(keyL1BufIdx_ % KEY_BUF_NUM) * keyBufferOffset_], loadData2DParamsV2);
+                 keyL1_[(keyL1BufIdx_ % keyBufNum_) * keyBufferOffset_], loadData2DParamsV2);
     }
 }
 
@@ -856,9 +1019,9 @@ template <typename QLIV2T>
 __aicore__ inline void QLIV2Matmul<QLIV2T>::AllocEventID()
 {
     SetMMLayoutTransform(true);
-    SetFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + 0);
-    SetFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + 1);
-    SetFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + 2);
+    for (uint32_t i = 0; i < keyBufNum_; ++i) {
+        SetFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + i);
+    }
 
     SetFlag<HardEvent::MTE1_MTE2>(QLIV2_QUERY_MTE1_MTE2_EVENT + 0);
     SetFlag<HardEvent::MTE1_MTE2>(QLIV2_QUERY_MTE1_MTE2_EVENT + 1);
@@ -874,9 +1037,9 @@ template <typename QLIV2T>
 __aicore__ inline void QLIV2Matmul<QLIV2T>::FreeEventID()
 {
     SetMMLayoutTransform(false);
-    WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + 0);
-    WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + 1);
-    WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + 2);
+    for (uint32_t i = 0; i < keyBufNum_; ++i) {
+        WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_KEY_MTE1_MTE2_EVENT + i);
+    }
 
     WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_QUERY_MTE1_MTE2_EVENT + 0);
     WaitFlag<HardEvent::MTE1_MTE2>(QLIV2_QUERY_MTE1_MTE2_EVENT + 1);
