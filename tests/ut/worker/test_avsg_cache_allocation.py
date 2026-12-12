@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -8,6 +9,7 @@ from vllm.v1.core.kv_cache_utils import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.attention.avsg_transport import AvsgTransport
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -50,10 +52,13 @@ def test_worker_sizes_logical_pool_and_guards_overrides(
             attention_config=SimpleNamespace(hisparse_config=None),
             cache_config=cache_config,
             kv_transfer_config=SimpleNamespace() if pd else None,
+            model_config=SimpleNamespace(max_model_len=8192),
         ),
         cache_config=cache_config,
         _avsg_endpoint_file="peer.json",
-        avsg_transport=SimpleNamespace(remote_block_capacity=peer_pages, block_size=128),
+        avsg_transport=SimpleNamespace(
+            remote_block_capacity=peer_pages, block_size=128, set_decode_budget=Mock(return_value=0), decode_capacity=0
+        ),
         get_kv_cache_spec=lambda: specs,
     )
     monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: [group])
@@ -64,6 +69,14 @@ def test_worker_sizes_logical_pool_and_guards_overrides(
         device_bytes += specs["main.0"].page_size_bytes + 2 * specs["main.0"].block_size * torch.int64.itemsize
     scale = worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group
     assert scale(worker, device_bytes) == limit * sum(spec.page_size_bytes for spec in specs.values())
+    worker.avsg_transport.set_decode_budget.assert_called_with(
+        (indexer_budget_blocks - limit) * specs["indexer.0"].page_size_bytes, 8192
+    )
+    cache_config.num_gpu_blocks_override = 1
+    scale(worker, device_bytes)
+    worker.avsg_transport.set_decode_budget.assert_called_with(
+        (indexer_budget_blocks - 1) * specs["indexer.0"].page_size_bytes, 8192
+    )
     cache_config.num_gpu_blocks_override = limit + 1
     with pytest.raises(ValueError, match="local indexer and peer permit"):
         scale(worker, device_bytes)
@@ -78,6 +91,36 @@ def test_peer_only_pipeline_rank_and_final_plan_guard(cache_specs):
     )
     with pytest.raises(ValueError, match="peer holds 3"):
         worker_module.NPUWorker.initialize_from_config(worker, SimpleNamespace(kv_cache_groups=groups, num_blocks=4))
+
+
+def test_decode_auto_budget_shares_local_indexer_space_and_respects_override(monkeypatch, cache_specs):
+    specs, group = cache_specs
+    transport = object.__new__(AvsgTransport)
+    transport._decode_layer_ids = {0, 1}
+    transport._max_decode_requests = 2
+    transport._block_size = 128
+    transport._remote_blocks = {0: 100_000, 1: 100_000}
+    transport._source_kv = torch.empty((1, 128, 512), dtype=torch.bfloat16)
+    transport._source_rope = torch.empty((1, 128, 64), dtype=torch.bfloat16)
+    cache_config = SimpleNamespace(num_gpu_blocks_override=None)
+    worker = SimpleNamespace(
+        vllm_config=SimpleNamespace(kv_transfer_config=None, model_config=SimpleNamespace(max_model_len=8192)),
+        cache_config=cache_config,
+        _avsg_endpoint_file="endpoint.json",
+        avsg_transport=transport,
+        get_kv_cache_spec=lambda: specs,
+    )
+    monkeypatch.setattr(worker_module, "get_kv_cache_groups", lambda *_: [group])
+    budget = 1024**3
+    scale = worker_module.NPUWorker._scale_kv_cache_memory_for_multi_group
+    page_bytes = specs["indexer.0"].page_size_bytes
+    logical_page = sum(spec.page_size_bytes for spec in specs.values())
+    blocks = scale(worker, budget) // logical_page
+    assert transport.decode_capacity == 2
+    assert 1 + 8192 // 256 <= blocks < budget // page_bytes
+    cache_config.num_gpu_blocks_override = budget // page_bytes
+    assert scale(worker, budget) // logical_page == cache_config.num_gpu_blocks_override
+    assert transport.decode_capacity == 0
 
 
 @pytest.mark.parametrize("num_blocks", [2, 7])
@@ -152,19 +195,24 @@ def test_zeroer_skips_remote_main_cache_and_keeps_indexer(monkeypatch, cache_spe
     assert seen == ["indexer.0"]
 
 
-@pytest.mark.parametrize("missing", [None, "npu_avsg_match", "npu_sparse_flash_attention"])
+@pytest.mark.parametrize(
+    "missing", [None, "npu_avsg_match", "npu_sparse_flash_attention", "npu_fused_quant_lightning_indexer_avsg_match"]
+)
 def test_avsg_worker_loads_required_kernels_with_general_custom_ops_disabled(monkeypatch, missing):
     from vllm_ascend.attention import avsg_transport
     from vllm_ascend.attention.sfa_avsg import AscendAvsgSFAImpl
 
     layer = object.__new__(AscendAvsgSFAImpl)
     layer.avsg_layer_id = 0
+    # Only layers that can produce quantized fused selections require G at startup.
+    eligible = missing == "npu_fused_quant_lightning_indexer_avsg_match"
+    monkeypatch.setattr(AscendAvsgSFAImpl, "supports_fused_decode", property(lambda _: eligible))
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={"attn": SimpleNamespace(impl=layer)}),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64), dtype=torch.bfloat16
         ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=1),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=1, max_num_seqs=1),
     )
     worker = SimpleNamespace(
         vllm_config=config, device="npu:0", parallel_config=None, model_runner=SimpleNamespace(model_memory_usage=0)

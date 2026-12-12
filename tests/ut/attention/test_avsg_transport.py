@@ -71,7 +71,7 @@ class MemoryPeer:
 
 
 @pytest.fixture
-def transport(tmp_path, monkeypatch):
+def transport(tmp_path, monkeypatch, request):
     peer = MemoryPeer()
     # Load the vendored wire-format validator without importing its NPU extension.
     package = ModuleType("avsg_urma")
@@ -124,8 +124,10 @@ def transport(tmp_path, monkeypatch):
         block_size=128,
         kv_dim=2,
         rope_dim=1,
-        max_tokens=4,
+        max_tokens=getattr(request, "param", 4),
         dtype=torch.float16,
+        decode_layer_ids=(0, 3),
+        max_decode_requests=8,
     )
     yield adapter, peer
     adapter.close()
@@ -135,6 +137,77 @@ def paged_cache():
     # Both real cache components are strided views into a paged allocation.
     packed = torch.arange(256 * 3, dtype=torch.float16).reshape(2, 128, 1, 3)
     return packed[..., :2], packed[..., 2:]
+
+
+def test_decode_hot_rows_follow_request_lifetime_and_layer(transport):
+    adapter, peer = transport
+    a, b, replacement = object(), object(), object()
+    assert adapter.prepare_decode(0, [a]) is None
+    adapter.set_decode_budget(1 << 30, 8192)
+    assert adapter.decode_capacity == 4
+    first = adapter.prepare_decode(0, [a])
+    first.status[0, 0] = 97
+    zero = torch.zeros((1, 1), dtype=torch.int32)
+    old_kv, old_rope = adapter.gather_decode(0, first, zero[0] + 1, zero.new_full((1, 1, 1, 2), -1), zero)
+    assert old_kv.shape[0] == old_rope.shape[0] == 64
+    assert adapter.prepare_decode(0, [b, a]).status[:, 0].tolist() == [-1, 97]
+    a, b = object(), object()
+    q = torch.tensor([1, 2], dtype=torch.int32)
+    counts = torch.ones((2, 1), dtype=torch.int32)
+    kv, rope = paged_cache()
+    for layer, sign in ((0, 1), (3, -1)):
+        adapter.publish(layer, sign * kv, sign * rope, torch.tensor([5, 7]))
+        batch = adapter.prepare_decode(layer, [a, b])
+        assert (batch.status == -1).all()
+        destinations = batch.table[:, 0] * adapter.block_size + 17
+        mapping = torch.stack((q.new_tensor([5, 7]), destinations), dim=-1).view(2, 1, 1, 2)
+        batch.status[:, 0] = torch.tensor([31 + layer, 41 + layer])
+        selected = adapter.gather_decode(layer, batch, q, mapping, counts)
+        for hot, reference in zip(selected, (kv, rope)):
+            torch.testing.assert_close(hot.flatten(0, 1)[destinations.long()], sign * reference.flatten(0, 1)[[5, 7]])
+
+    # Ordinary prefill can overwrite registered selection while both decode layers remain live.
+    adapter.gather(3, q[:1], q.new_tensor([[[[5, 0]]]]), counts[:1])
+    for layer, sign in ((0, 1), (3, -1)):
+        batch = adapter.prepare_decode(layer, [b, a])
+        assert batch.status[:, 0].tolist() == [41 + layer, 31 + layer]
+        destinations = batch.table[:, 0] * adapter.block_size + 17
+        selected = adapter.gather_decode(layer, batch, q, mapping.fill_(-1), counts.zero_())
+        for hot, reference in zip(selected, (kv, rope)):
+            torch.testing.assert_close(hot.flatten(0, 1)[destinations.long()], sign * reference.flatten(0, 1)[[7, 5]])
+        batch = adapter.prepare_decode(layer, [replacement, b])
+        assert (batch.status[0] == -1).all()
+        assert batch.status[1, 0] == 41 + layer
+    assert peer.session.bind_staging.call_count == 1
+
+
+@pytest.mark.parametrize("transport", [5], indirect=True)
+def test_decode_reads_span_registered_capacity_and_poison_on_failure(transport):
+    adapter, peer = transport
+    owners = [object() for _ in range(5)]
+    adapter.set_decode_budget(1 << 30, 8192)
+    assert adapter.decode_capacity == 5
+    assert adapter.prepare_decode(0, owners + [object()]) is None
+    with pytest.raises(ValueError, match="distinct owner"):
+        adapter.prepare_decode(0, [owners[0], owners[0]])
+    batch = adapter.prepare_decode(0, owners)
+    q = torch.arange(1, 6, dtype=torch.int32)
+    kv, rope = paged_cache()
+    adapter.publish(0, kv, rope, q)
+    mapping = torch.full((5, 1, 2048, 2), -1, dtype=torch.int32)
+    destinations = batch.table[:, 0] * adapter.block_size + q
+    mapping[:, 0, 0] = torch.stack((q, destinations), dim=-1)
+    counts = torch.ones((5, 1), dtype=torch.int32)
+    selected = adapter.gather_decode(0, batch, q, mapping, counts)
+    for hot, reference in zip(selected, (kv, rope)):
+        torch.testing.assert_close(hot.flatten(0, 1)[destinations.long()], reference.flatten(0, 1)[q.long()])
+    assert peer.session.check_graph_copy.call_count == 3  # one WRITE and two bounded READs
+    batch.status.fill_(99)
+    peer.failure = "read"
+    with pytest.raises(RuntimeError, match="failed transfer"):
+        adapter.gather_decode(0, batch, q, mapping, counts)
+    with pytest.raises(RuntimeError, match="closed"):
+        adapter.prepare_decode(0, owners)
 
 
 def test_publish_and_gather_permuted_rows(transport):

@@ -1,6 +1,8 @@
 # GLM-5.3 的 AVSG eager 验证
 
-此分支基于 `releases/v0.30.0@6cbe76554e6f9dd4c487a3c46a15613684f7147e`，将 GLM 的历史主 KV 和 RoPE 放在独立 peer NPU 的 HBM。模型卡保留 Lightning Indexer 缓存，以及所有注意力层共用的当步写入暂存和 8192 行选择缓冲。新 KV 写入 peer 后，AVSG 按每个查询的因果 TopK 读取所需行，再计算 SFA。前缀命中沿用调度器分配的远端物理页。
+此分支基于 `releases/v0.30.0@6cbe76554e6f9dd4c487a3c46a15613684f7147e`，将 GLM 的历史主 KV 和 RoPE 放在独立 peer NPU 的 HBM。模型卡保留 Lightning Indexer 缓存和收发暂存。新 KV 写入 peer 后，AVSG 按因果 TopK 读取所需行，再计算 SFA。前缀命中沿用调度器分配的远端物理页。
+
+在 Eager 服务中，通过 `--attention-config '{"indexer_kv_dtype":"fp8"}'` 或 `"mxfp4"` 选择对应的量化索引器，同时保持主 KV 为 BF16。整批请求各生成一个 token 时，有独立适配索引器的层调用一次融合 LI V2 + KVMatch。每个请求在每个适配层各有 8192 个热槽，连续步只从 peer 读取未命中的主 KV/RoPE。请求换行可复用原热槽；新请求重用同一行时从空状态开始。启动日志给出可容纳的请求数。超过容量、混有 prefill 或共享层复用已有 TopK 时，沿用逐行选择流程。下文的 `bf16` 命令可用于验证原有流程。
 
 配套上游 vLLM 为 `v0.30.0@ced6857a`。AVSG eager 与原生算子从已有适配提交 `a5db3fde8` 迁入，其 recipes 源版本为 `d107a3e106866344c05c6ba58948ab1f196c6169`，HIXL 源版本为 `5ac7f35b4aa916db77aac58ea6d3d5c16e20f5fe`。本轮源码与主机验证记录对应当前分支，设备结果需在该组合上重新取得。
 

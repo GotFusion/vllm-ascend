@@ -5,12 +5,32 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
 
 # Match uses the same power-of-two selection pool as the GLM recipe.
 AVSG_SELECTION_TOKENS = 8192
+AVSG_DECODE_TOPK = 2048
+AVSG_MAX_DECODE_BATCH = 128
+
+
+@dataclass
+class AvsgDecodeBatch:
+    """G's per-request hot page tables and writable status for one invocation."""
+
+    table: torch.Tensor
+    status: torch.Tensor
+    rows: torch.Tensor
+
+
+@dataclass
+class _DecodeLayer:
+    kv: torch.Tensor
+    rope: torch.Tensor
+    status: torch.Tensor
+    owners: list[object | None]
 
 
 class AvsgTransport:
@@ -27,6 +47,8 @@ class AvsgTransport:
         rope_dim: int,
         max_tokens: int,
         dtype: torch.dtype,
+        decode_layer_ids: Sequence[int] = (),
+        max_decode_requests: int = 0,
     ) -> None:
         # The native extension depends on the worker's NPU runtime and patched HIXL.
         from avsg_urma import AvsgUrmaSession, RemoteCache
@@ -46,6 +68,10 @@ class AvsgTransport:
         self._remote_blocks = {layer: layout.blocks for layer, layout in remote.items()}
         self._block_size = block_size
         self._max_tokens = max_tokens
+        self._decode_layer_ids = frozenset(decode_layer_ids)
+        self._max_decode_requests = min(max_decode_requests, max_tokens, AVSG_MAX_DECODE_BATCH)
+        self.decode_capacity = 0
+        self._decode_layers: dict[int, _DecodeLayer] = {}
         selection_blocks = AVSG_SELECTION_TOKENS // block_size
         source_blocks = (max_tokens + block_size - 1) // block_size
         # HIXL pairs the two registered regions with the peer's KV and RoPE banks.
@@ -109,6 +135,101 @@ class AvsgTransport:
     def staging_cache(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Paged views of the WRITE buffers shared across layers for this scheduler step."""
         return self._source_kv.unsqueeze(2), self._source_rope.unsqueeze(2)
+
+    def set_decode_budget(self, available_bytes: int, max_model_len: int) -> int:
+        """Return the reserved bytes for lazy hot slabs, their growth and decode workspace."""
+        if not self._decode_layer_ids or not self._max_decode_requests:
+            return 0
+        status_bytes = 2 * AVSG_SELECTION_TOKENS * torch.int32.itemsize
+        item_bytes = self._source_kv.element_size()
+        kv_dim, rope_dim = self._source_kv.shape[-1], self._source_rope.shape[-1]
+        hot_bytes = AVSG_SELECTION_TOKENS * (kv_dim + rope_dim) * item_bytes + status_bytes
+        # Temporary batch status, mapping/indices and the larger of the two miss payload copies.
+        step_bytes = status_bytes + AVSG_DECODE_TOPK * (max(kv_dim, rope_dim) * item_bytes + 64)
+        # The dummy memory profile skips fused decode. G's tiling uses up to 64
+        # cubes, four query rows per tile, FP16 scores and two FP16/INT32 merge tiles.
+        max_cubes, tile_rows = 64, 4
+        score_stride = ((max_model_len + 127) // 128) * 128
+        kernel_bytes = max_cubes * tile_rows * (score_stride * 2 + 2 * AVSG_DECODE_TOPK * 6)
+        # Reserve runtime scratch for the CANN call in addition to its score/merge data.
+        kernel_bytes += 32 * 1024**2
+        # Growing one layer may briefly keep its previous (at most B-1 rows) allocation alive.
+        row_bytes = (len(self._decode_layer_ids) + 1) * hot_bytes + step_bytes
+        self.decode_capacity = min(
+            self._max_decode_requests, max(0, available_bytes - kernel_bytes + hot_bytes) // row_bytes
+        )
+        return kernel_bytes + self.decode_capacity * row_bytes - hot_bytes if self.decode_capacity else 0
+
+    def prepare_decode(self, layer_id: int, owners: Sequence[object]) -> AvsgDecodeBatch | None:
+        """Assign stable hot rows to request lifetimes; absent owners may be evicted."""
+        if self._closed:
+            raise RuntimeError("AVSG transport is closed")
+        if layer_id not in self._decode_layer_ids or not 0 < len(owners) <= self.decode_capacity:
+            return None
+        active = set(owners)
+        if None in active or len(active) != len(owners):
+            raise ValueError("AVSG decode requires one distinct owner per request")
+        layer = self._decode_layers.get(layer_id)
+        if layer is None or len(owners) > len(layer.owners):
+            old_size = len(layer.owners) if layer is not None else 0
+            size = min(self.decode_capacity, max(len(owners), 2 * old_size))
+            blocks = size * self.selection_block_table.shape[1]
+            expanded = _DecodeLayer(
+                self._source_kv.new_empty((blocks, self._block_size, 1, self._source_kv.shape[-1])),
+                self._source_rope.new_empty((blocks, self._block_size, 1, self._source_rope.shape[-1])),
+                self._step_rows.new_empty((size, 2 * AVSG_SELECTION_TOKENS)),
+                [None] * size,
+            )
+            if layer is not None:
+                for new, old in ((expanded.kv, layer.kv), (expanded.rope, layer.rope), (expanded.status, layer.status)):
+                    new[: old.shape[0]].copy_(old)
+                expanded.owners[:old_size] = layer.owners
+            layer = expanded
+            self._decode_layers[layer_id] = layer
+        resident = {owner: row for row, owner in enumerate(layer.owners) if owner in active}
+        free = (row for row, owner in enumerate(layer.owners) if owner not in active)
+        rows = []
+        for owner in owners:
+            row = resident.get(owner)
+            if row is None:
+                row = next(free)
+                layer.owners[row] = owner
+                layer.status[row].fill_(-1)
+            rows.append(row)
+        row_ids = torch.tensor(rows, device=layer.status.device, dtype=torch.long)
+        table = row_ids.int().unsqueeze(1) * self.selection_block_table.shape[1] + self.selection_block_table
+        return AvsgDecodeBatch(table, layer.status.index_select(0, row_ids), row_ids)
+
+    def gather_decode(
+        self, layer_id: int, batch: AvsgDecodeBatch, q_lens: torch.Tensor, mapping: torch.Tensor, counts: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read this step's misses into registered staging, then publish the new hot state."""
+        if self._closed:
+            raise RuntimeError("AVSG transport is closed")
+        layer = self._decode_layers[layer_id]
+        batch_size, _, topk, _ = mapping.shape
+        if topk > AVSG_DECODE_TOPK or topk == 0 or mapping.shape != (batch.rows.numel(), 1, topk, 2):
+            raise ValueError("AVSG decode expects Q=1 mapping with at most 2048 entries per request")
+        rows_per_read = AVSG_SELECTION_TOKENS // topk
+        try:
+            for start in range(0, batch_size, rows_per_read):
+                stop = min(start + rows_per_read, batch_size)
+                pairs = mapping[start:stop, 0]
+                lengths = counts[start:stop]
+                # Keep the registered buffer shared with prefill. URMA writes a dense
+                # span per request, while SFA reads G's persistent layer-local destinations.
+                staged = torch.arange((stop - start) * topk, device=pairs.device, dtype=torch.int32).view(-1, topk)
+                compact = torch.stack((pairs[..., 0], staged), dim=-1).unsqueeze(1)
+                selected = self.gather(layer_id, q_lens[start:stop] - start, compact, lengths)
+                valid = (staged[0] < lengths).reshape(-1).nonzero().flatten()
+                destinations = pairs[..., 1].reshape(-1).index_select(0, valid).long()
+                for target, source in zip((layer.kv, layer.rope), selected):
+                    target.flatten(0, 1).index_copy_(0, destinations, source.flatten(0, 1).index_select(0, valid))
+            layer.status.index_copy_(0, batch.rows, batch.status)
+        except Exception:
+            self.close()
+            raise
+        return layer.kv, layer.rope
 
     def staging_slots(self, slots: torch.Tensor) -> torch.Tensor:
         """Map remote slot IDs to step-local row numbers, retaining padding holes."""

@@ -73,7 +73,7 @@ from vllm.v1.worker.workspace import init_workspace_manager
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend_config
 from vllm_ascend.batch_invariant import init_batch_invariance
-from vllm_ascend.core.kv_cache_interface import get_avsg_cache_block_limit
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, get_avsg_cache_block_limit
 from vllm_ascend.core.kv_cache_placement import (
     KVPPPhysicalCachePlan,
     create_kvpp_cache_allocation_plan,
@@ -717,6 +717,27 @@ class NPUWorker(WorkerBase):
             override = self.cache_config.num_gpu_blocks_override
             if override is not None and override > block_limit:
                 raise ValueError(f"AVSG cannot allocate {override} blocks: local indexer and peer permit {block_limit}")
+            indexer_page_bytes = sum(
+                spec.page_size_bytes for spec in kv_cache_spec.values() if isinstance(spec, AscendSFAIndexerCacheSpec)
+            )
+            max_len = self.vllm_config.model_config.max_model_len
+            if max_len <= 0:  # Auto-fit has not resolved the context length yet.
+                max_len = transport.remote_block_capacity * transport.block_size
+            # Core reserves a null block and allocates independent pages per cache group.
+            # Keep a full-length request when auto-sizing, or respect the user's explicit pool.
+            minimum_blocks = 1 + sum(
+                (max_len + group.kv_cache_spec.block_size - 1) // group.kv_cache_spec.block_size
+                for group in kv_cache_groups
+            )
+            required = min(block_limit, minimum_blocks) if override is None else override
+            reserved = transport.set_decode_budget(available_memory - required * indexer_page_bytes, max_len)
+            if indexer_page_bytes:
+                block_limit = min(block_limit, (available_memory - reserved) // indexer_page_bytes)
+            logger.info(
+                "AVSG persistent Q=1 selection fits %d requests per batch, reserving %.1f MiB.",
+                transport.decode_capacity,
+                reserved / 1024**2,
+            )
             logger.info("AVSG local indexer and remote main KV allow up to %d scheduler blocks.", block_limit)
             # Express the physical ID limit in Core's logical GLM pool byte units.
             return block_limit * _pool_bytes_per_block(kv_cache_groups)
@@ -939,7 +960,11 @@ class NPUWorker(WorkerBase):
             extension = import_module("vllm_ascend.vllm_ascend_C")
         except (ImportError, OSError) as exc:
             raise RuntimeError(f"AVSG could not load vllm_ascend.vllm_ascend_C: {exc}") from exc
-        for name in ("npu_avsg_match", "npu_sparse_flash_attention"):
+        decode_layers = [layer.avsg_layer_id for layer in layers if layer.supports_fused_decode]
+        required_ops = ["npu_avsg_match", "npu_sparse_flash_attention"]
+        if decode_layers:
+            required_ops.append("npu_fused_quant_lightning_indexer_avsg_match")
+        for name in required_ops:
             op = getattr(torch.ops._C_ascend, name, None)
             if op is None or not op.default.has_kernel_for_dispatch_key(torch._C.DispatchKey.PrivateUse1):
                 raise RuntimeError(f"AVSG requires an NPU kernel for _C_ascend::{name} in {extension.__file__}")
@@ -951,6 +976,8 @@ class NPUWorker(WorkerBase):
             rank=get_global_rank(self.parallel_config),
             device=self.device,
             layer_ids=[layer.avsg_layer_id for layer in layers],
+            decode_layer_ids=decode_layers,
+            max_decode_requests=self.vllm_config.scheduler_config.max_num_seqs,
             block_size=128,  # AscendSFA's kernel page size, independent of scheduler group padding.
             kv_dim=model.kv_lora_rank,
             rope_dim=model.qk_rope_head_dim,
