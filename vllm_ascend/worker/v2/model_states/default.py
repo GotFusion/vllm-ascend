@@ -31,6 +31,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h import get_prebound_copy_sfa_slots
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.copy_sfa_topk_slots import CopySfaRequestStates
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
@@ -39,6 +40,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata, ring_state_update_skipped
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch
+from vllm_ascend.worker.v2.model_states.avsg import AvsgDecodeOwners
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.device_metadata import TargetDeviceMetadata
@@ -54,9 +56,12 @@ class AscendModelState(DefaultModelState):
     kvpp_runtime: "KVPPRuntime | None" = None
     kvpp_is_dummy_run: bool = False
     device_metadata: "TargetDeviceMetadata | None" = None
+    _avsg_owners: AvsgDecodeOwners | None = None
 
     def finish_execution(self, *, failed: bool) -> None:
         """Join auxiliary metadata work even if input preparation failed."""
+        if failed and self._avsg_owners is not None:
+            self._avsg_owners.invalidate()
         if self.device_metadata is not None:
             self.device_metadata.finish()
 
@@ -70,7 +75,10 @@ class AscendModelState(DefaultModelState):
         self._offload_live_req_ids: Collection[str] = ()
         self._offload_draft_attn_groups: list[list[AttentionGroup]] = []
         self._offload_draft_layer_names: set[str] = set()
-        sparse_cfg = get_ascend_config().sparse_kv_offload_config
+        ascend_config = get_ascend_config()
+        if ascend_config.avsg_config.enabled:
+            self._avsg_owners = AvsgDecodeOwners()
+        sparse_cfg = ascend_config.sparse_kv_offload_config
         if sparse_cfg.enabled:
             pin_memory = is_pin_memory_available()
             self._offload_req_ids = CpuGpuBuffer(
@@ -97,6 +105,8 @@ class AscendModelState(DefaultModelState):
 
     def remove_request(self, req_id: str) -> None:
         super().remove_request(req_id)
+        if self._avsg_owners is not None:
+            self._avsg_owners.remove_request(req_id)
         if self._offload_request_states is not None:
             self._offload_request_states.remove_request(req_id)
 
@@ -318,6 +328,15 @@ class AscendModelState(DefaultModelState):
             copy_sfa_restore_tails=restore_copy_sfa_tails,
             draft_layer_names=getattr(self, "_offload_draft_layer_names", None),
         )
+        if self._avsg_owners is not None:
+            owners = self._avsg_owners.prepare(
+                input_batch,
+                eager=cudagraph_mode == CUDAGraphMode.NONE,
+                dummy=for_capture or self.kvpp_is_dummy_run or input_batch.is_dummy,
+            )
+            for metadata in self.attn_metadata.values():
+                if isinstance(metadata, AscendSFAMetadata):
+                    metadata.avsg_decode_owners = owners
         if restore_copy_sfa_tails:
             manager = get_sparse_kv_offload_manager()
             for metadata in self.attn_metadata.values():

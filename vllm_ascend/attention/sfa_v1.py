@@ -455,6 +455,8 @@ class AscendSFAMetadata:
     # Profiling batches must never publish rows to the peer cache.
     offload_dummy: bool = False
     query_start_loc_cpu: torch.Tensor | None = None
+    # Request lifetimes in scheduler order for an unpadded AVSG Q=1 decode.
+    avsg_decode_owners: tuple[int, ...] | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -1584,9 +1586,9 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         return hidden_states, ql_nope, q_pe, q_c
 
-    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
-        """Allow an attention backend to supply indexer selection metadata."""
-        return
+    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata):
+        """Return the indexer metadata for this layer's forward call."""
+        return indexer_metadata
 
     def _get_indexcache_topk_indices(self, num_tokens: int) -> torch.Tensor:
         if self.topk_indices_buffer is None:
@@ -2125,7 +2127,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             # independently built metadata.
             assert k_hidden_states is not None
             assert indexer_attn_metadata is not None
-            self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
+            indexer_attn_metadata = self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             topk_indices = self.indexer(
                 hidden_states,
                 q_c,

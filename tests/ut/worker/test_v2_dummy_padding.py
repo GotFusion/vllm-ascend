@@ -11,9 +11,11 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.utils import get_uniform_decode_token_count
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+from vllm_ascend.worker.v2.model_states.avsg import AvsgDecodeOwners
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
@@ -378,3 +380,41 @@ def test_attention_keeps_actual_queries_and_padded_dummy_inputs(buffers, mode, i
     assert kwargs["max_query_len"] == 2
     assert kwargs["query_start_loc_cpu"].tolist() == [0, 2]
     assert kwargs["seq_lens_np"].tolist() == [2]
+
+
+def test_avsg_owner_metadata_is_scoped_to_the_real_decode_forward(buffers, monkeypatch):
+    with patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"):
+        batch = AscendInputBatch.make_dummy(2, 2, buffers)
+    batch.is_dummy = False
+    batch.req_ids[:] = ["a", "b"]
+    batch.is_prefilling_np[:] = False
+    state = AscendModelState.__new__(AscendModelState)
+    state.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=1))
+    state.max_model_len = 128
+    state._offload_request_states = state.mm_prefix_ranges = state.prompt_embeds_state = None
+    # Two layers can share a builder result. Indexer metadata has its own type.
+    main = AscendSFAMetadata.__new__(AscendSFAMetadata)
+    indexer = SimpleNamespace()
+    metadata = {"layer0": main, "layer1": main, "indexer": indexer}
+    monkeypatch.setattr("vllm_ascend.worker.v2.model_states.default.build_attn_metadata", lambda **_: metadata)
+
+    def prepare(*, capture=False):
+        assert (
+            state.prepare_attn(batch, CUDAGraphMode.NONE, (), torch.empty(0), [], None, for_capture=capture) is metadata
+        )
+        assert not hasattr(indexer, "avsg_decode_owners")
+        return main.avsg_decode_owners
+
+    assert prepare() is None
+    state._avsg_owners = AvsgDecodeOwners()
+    a, b = prepare()
+    assert prepare(capture=True) is None
+    batch.num_computed_tokens_np[:] += 1
+    assert prepare() == (a, b)
+    state.remove_request("b")
+    batch.num_computed_tokens_np[:] += 1
+    next_a, new_b = prepare()
+    assert next_a == a and new_b != b
+    state.finish_execution(failed=True)
+    batch.num_computed_tokens_np[:] += 1
+    assert not set(prepare()).intersection((a, new_b))

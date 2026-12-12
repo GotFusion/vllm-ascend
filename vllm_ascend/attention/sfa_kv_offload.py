@@ -681,10 +681,11 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
             self._current_layer_name = None
             self._copy_sfa_metadata = None
 
-    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
+    def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata):
         indexer_metadata.topk_selector = (
             self._lim_select if attn_metadata.fused_copy_sfa_enabled and not self.skip_topk else None
         )
+        return indexer_metadata
 
     def _lim_select(self, query, weights, indexer, indexer_metadata, query_scale=None):
         metadata = self._copy_sfa_metadata
