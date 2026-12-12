@@ -572,6 +572,55 @@ def test_c4_a5_selector_operator_contract(monkeypatch, query_lengths, key_length
     assert select_op.call_args.kwargs["block_table"] is metadata.block_table
 
 
+@pytest.mark.parametrize("mode", [1, 5])
+def test_avsg_q1_selects_whole_batch_with_persistent_cache(monkeypatch, mode):
+    batch, padded, heads, page = 3, 4, 16, 128
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(indexer)
+    indexer.n_head, indexer.topk_tokens = heads, 2048
+    indexer.enable_sparse_li_c4 = mode == 5
+    indexer.enable_sparse_li_c8 = mode == 1
+    indexer.c8_k_cache_dtype = torch.float8_e4m3fn
+    dtype = torch.uint8 if mode == 5 else torch.float8_e4m3fn
+    width = 64 if mode == 5 else 128
+    scale_dtype = torch.float8_e8m0fnu if mode == 5 else torch.float32
+    scale_shape = (2, 2) if mode == 5 else (1,)
+    key = torch.empty(8, page, 1, width, dtype=dtype)[1::2]
+    key_scale = torch.empty(8, page, 1, *scale_shape, dtype=scale_dtype)[1::2]
+    indexer.k_cache = SimpleNamespace(kv_cache=(key, key_scale))
+    query = torch.empty(padded * heads, width, dtype=dtype)
+    q_scale = torch.empty((padded, heads, 2, 2) if mode == 5 else (padded * heads,), dtype=scale_dtype)
+    weights = torch.arange(padded * 2 * heads).reshape(padded, -1)[:, :heads].to(torch.bfloat16)
+    prefix = torch.arange(batch + 1, dtype=torch.int32)
+    lengths = torch.tensor([129, 66, 99], dtype=torch.int32)
+    full = torch.tensor([[2, 0, 0], [1, 0, 0], [3, 0, 0]], dtype=torch.int32)[:, :2]
+    hot = torch.arange(batch * 16, dtype=torch.int32).view(batch, 16)
+    status = torch.full((batch, 4096), -1, dtype=torch.int32)
+    outputs = (Mock(), Mock(), Mock(), Mock())
+    fused = Mock(return_value=outputs)
+    monkeypatch.setattr(torch.ops._C_ascend, "npu_fused_quant_lightning_indexer_avsg_match", fused, raising=False)
+
+    assert indexer.select_avsg_q1(query, weights, q_scale, prefix, lengths, full, hot, status) is outputs
+    fused.assert_called_once()
+    q, k, w, qs, ks, cu_q, k_lens, cold_pages, hot_pages, state, actual_mode = fused.call_args.args
+    assert (actual_mode, fused.call_args.kwargs) == (mode, {"topk": 2048})
+    assert q.shape == (batch, heads, width) and q.data_ptr() == query.data_ptr()
+    assert k is key and ks.data_ptr() == key_scale.data_ptr() and ks.stride(0) == key_scale.stride(0)
+    assert qs.shape == ((batch, heads, 2, 2) if mode == 5 else (batch, heads))
+    assert ks.shape == (key_scale.shape if mode == 5 else key_scale.shape[:-1])
+    assert qs.data_ptr() == q_scale.data_ptr() and qs.dtype == ks.dtype == scale_dtype
+    torch.testing.assert_close(w, weights[:batch].float())
+    torch.testing.assert_close(cold_pages, full)
+    assert cold_pages.is_contiguous() and w.is_contiguous()
+    assert cu_q is prefix and k_lens is lengths and hot_pages is hot and state is status
+
+
+@pytest.mark.parametrize("c8", [False, True])
+def test_avsg_q1_leaves_unquantized_and_int8_on_existing_selector(c8):
+    indexer = SimpleNamespace(enable_sparse_li_c4=False, enable_sparse_li_c8=c8, c8_k_cache_dtype=torch.int8)
+    assert AscendSFAIndexerBackend.avsg_q1_quant_mode.fget(indexer) is None
+
+
 def test_c4_cache_spec_accounts_for_packed_key_and_mx_scales():
     spec = AscendSFAIndexerCacheSpec(
         block_size=128,

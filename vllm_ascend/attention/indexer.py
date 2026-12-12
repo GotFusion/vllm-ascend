@@ -52,6 +52,8 @@ from vllm_ascend.utils import (
 # tuple (the scale slot exists only when LI C8 is enabled).
 INDEXER_K_CACHE_SLOT = 0
 INDEXER_SCALE_CACHE_SLOT = 1
+AVSG_QUANT_FP8 = 1
+AVSG_QUANT_MXFP4 = 5
 
 
 @dataclass
@@ -87,7 +89,7 @@ class AscendSFAIndexerMetadata:
     # Optional selection supplied by the owning attention implementation.
     # Projection, rope and cache writes continue to use this backend.
     # The selector receives ``(q_li, weights, indexer, metadata, q_li_scale)``;
-    # ``q_li_scale`` is set only when LI C8 has already quantized ``q_li``.
+    # Quantized C8 and C4 selectors receive the scale from the Q projection.
     topk_selector: Any | None = None
 
 
@@ -258,6 +260,53 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             return x, scale.view(self.c4_k_scale_cache_dtype)
         x, scale = torch_npu.npu_dynamic_quant(x, dst_type=self.c8_k_cache_dtype)
         return x, scale.to(self.c8_k_scale_cache_dtype)
+
+    @property
+    def avsg_q1_quant_mode(self) -> int | None:
+        if self.enable_sparse_li_c4:
+            return AVSG_QUANT_MXFP4
+        if self.enable_sparse_li_c8 and self.c8_k_cache_dtype == torch.float8_e4m3fn:
+            return AVSG_QUANT_FP8
+        return None
+
+    def select_avsg_q1(
+        self,
+        query: torch.Tensor,
+        weights: torch.Tensor,
+        query_scale: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        seqused_k: torch.Tensor,
+        full_block_table: torch.Tensor,
+        hot_block_table: torch.Tensor,
+        status: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Select and match one decode token per live request after index K has been written."""
+        mode = self.avsg_q1_quant_mode
+        assert mode is not None and query_scale is not None
+        batch = seqused_k.shape[0]
+        key, key_scale = self.k_cache.kv_cache
+        # Dynamic quantization flattens (tokens, heads). Keep the packed C4
+        # dimension and strided K pages, and omit any padded query rows.
+        query = query.view(-1, self.n_head, key.shape[-1])[:batch]
+        if self.enable_sparse_li_c4:
+            query_scale = query_scale[:batch]
+        else:
+            query_scale = query_scale.view(-1, self.n_head)[:batch]
+            key_scale = key_scale.squeeze(2)
+        return torch.ops._C_ascend.npu_fused_quant_lightning_indexer_avsg_match(
+            query,
+            key,
+            weights[:batch].to(torch.float32).contiguous(),
+            query_scale,
+            key_scale,
+            cu_seqlens_q,
+            seqused_k,
+            full_block_table.contiguous(),
+            hot_block_table,
+            status,
+            mode,
+            topk=self.topk_tokens,
+        )
 
     def write_cache(
         self,
