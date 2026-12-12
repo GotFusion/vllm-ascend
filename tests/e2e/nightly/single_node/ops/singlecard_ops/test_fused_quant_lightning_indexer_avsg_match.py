@@ -17,6 +17,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import bootstrap_custom_op_env
 
 from .avsg_match_reference import assert_step_states, cpu_avsg_match
+from .avsg_numerical_reference import PROBES, check_selection, make_probe, reference_scores
 
 PAGE = 128
 TOPK = 2048
@@ -240,8 +241,8 @@ def assert_original_outputs(outputs, original):
     torch.testing.assert_close(mapping[valid], raw_mapping[..., :width, :][valid])
 
 
-def check_step(case, query, memory, match_state=None, *, expect_tail=True, original_width=None):
-    ids = case.reference(query)
+def check_step(case, query, memory, match_state=None, *, expect_tail=True, original_width=None, reference_ids=None):
+    ids = case.reference(query) if reference_ids is None else reference_ids
     ordered = ids.cpu()
     expected = ordered.long().view(-1, case.topk)
     before = case.status.cpu()
@@ -896,6 +897,40 @@ def test_tied_and_critical_scores(quant_mode, lanes):
     match_state = case.status.clone()
     for query in case.queries:
         check_step(case, query, memory, match_state=match_state)
+
+
+@pytest.mark.parametrize("quant_mode", QUANT_MODES)
+@pytest.mark.parametrize("scenario", PROBES)
+def test_numerical_boundary(quant_mode, scenario):
+    mode = {FP8: "fp8", MXFP4: "mxfp4", MXFP8: "mxfp8"}[quant_mode]
+    probe = make_probe(mode, scenario, TOPK, HEADS)
+    scores = reference_scores(probe)
+    case = Case(1, 1, 2 * TOPK, length=len(scores), steps=0, quant_mode=quant_mode)
+    physical_order = case.full_pages[0].argsort()
+
+    def paged(data):
+        # Byte indexing also works on CPUs without float8 advanced indexing.
+        pages = data.reshape(-1, PAGE, 1, *data.shape[1:])
+        return pages.view(torch.uint8)[physical_order].view(data.dtype).npu()
+
+    case.key = paged(probe.key)
+    case.key_scale = paged(probe.key_scale)
+    case.weights, case.query_scale = probe.weights.npu(), probe.query_scale.npu()
+    query = probe.query.npu()
+    memory = torch.full((case.capacity,), -1, dtype=torch.long)
+    # Start with the old boundary in cache, expose its challenger, then replay warm.
+    resident = set()
+    for length in (TOPK, len(scores), len(scores)):
+        case.key_lengths = [length]
+        case.k_lens.fill_(length)
+        ordered = case.reference(query).cpu()
+        check_selection(scores[:length], ordered, TOPK)
+        hits = check_step(case, query, memory, reference_ids=ordered)
+        selected = set(ordered.flatten().tolist())
+        assert hits.tolist() == [len(selected & resident)]
+        resident.update(selected)
+        winner = ordered[ordered >= TOPK - 1].item()
+        print(f"AVSG_NUMERIC {mode} {scenario} step={case.verified_steps} K={length} winner={winner} hits={hits[0]}")
 
 
 def benchmark():
