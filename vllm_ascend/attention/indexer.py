@@ -36,7 +36,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_dcp_max_local_block_table_cols,
     get_sfa_pcp_global_metadata,
 )
-from vllm_ascend.attention.utils import split_decodes_and_prefills
+from vllm_ascend.attention.utils import _view_cache_as_operator_pages, split_decodes_and_prefills
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
@@ -52,6 +52,7 @@ from vllm_ascend.utils import (
 # tuple (the scale slot exists only when LI C8 is enabled).
 INDEXER_K_CACHE_SLOT = 0
 INDEXER_SCALE_CACHE_SLOT = 1
+INDEXER_BLOCK_SIZE = 128
 AVSG_QUANT_FP8 = 1
 AVSG_QUANT_MXFP4 = 5
 
@@ -167,7 +168,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     @staticmethod
     def get_supported_kernel_block_sizes() -> list[int]:
-        return [128]
+        return [INDEXER_BLOCK_SIZE]
 
     # ---- model-side impl interface (per-layer instance) ----
 
@@ -261,6 +262,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         x, scale = torch_npu.npu_dynamic_quant(x, dst_type=self.c8_k_cache_dtype)
         return x, scale.to(self.c8_k_scale_cache_dtype)
 
+    def _selection_cache(self) -> tuple[torch.Tensor, ...]:
+        # V2 can bind several kernel pages in a single scheduler page. Both
+        # prefill LI and fused decode address K and its scales by kernel page ID.
+        cache = self.k_cache.kv_cache
+        if cache[INDEXER_K_CACHE_SLOT].shape[1] == INDEXER_BLOCK_SIZE:
+            return cache
+        return tuple(_view_cache_as_operator_pages(t, INDEXER_BLOCK_SIZE) for t in cache)
+
     @property
     def avsg_q1_quant_mode(self) -> int | None:
         if self.enable_sparse_li_c4:
@@ -284,7 +293,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         mode = self.avsg_q1_quant_mode
         assert mode is not None and query_scale is not None
         batch = seqused_k.shape[0]
-        key, key_scale = self.k_cache.kv_cache
+        key, key_scale = self._selection_cache()
         # Dynamic quantization flattens (tokens, heads). Keep the packed C4
         # dimension and strided K pages, and omit any padded query rows.
         query = query.view(-1, self.n_head, key.shape[-1])[:batch]
@@ -548,7 +557,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             q_li_scale,
             q_li_shape_ori,
             weights,
-            self.k_cache.kv_cache,
+            self._selection_cache(),
             INDEXER_K_CACHE_SLOT,
             INDEXER_SCALE_CACHE_SLOT,
             indexer_metadata,

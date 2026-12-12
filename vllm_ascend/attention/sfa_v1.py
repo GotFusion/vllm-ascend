@@ -35,6 +35,7 @@ from vllm_ascend.attention.utils import (
     SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
     PreprocessType,
+    _view_cache_as_operator_pages,
     ascend_chunked_prefill_workspace_size,
     get_sfa_qsfa_packed_head_dim,
     get_tq_fused_slot_bytes,
@@ -152,21 +153,6 @@ def build_smla_metadata(metadata, buffer, num_heads, head_dim, topk, cu_seqlens_
         raise ValueError(f"Sparse MLA plan must contain {buffer.numel()} int32 values, got {generated.numel()}.")
     buffer.copy_(generated)
     metadata.smla_metadata = buffer
-
-
-def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch.Tensor:
-    """Expose oversized contiguous storage pages at operator block granularity."""
-    storage_block_size = cache.shape[1]
-    if storage_block_size == block_size:
-        return cache
-    if storage_block_size % block_size:
-        raise ValueError(
-            f"Sparse MLA storage block size {storage_block_size} is not divisible by operator block size {block_size}."
-        )
-    try:
-        return cache.view(-1, block_size, *cache.shape[2:])
-    except RuntimeError as err:
-        raise ValueError("Sparse MLA oversized storage pages must support a zero-copy operator-page view.") from err
 
 
 def sparse_mla(query, cache, indices, metadata, scale):

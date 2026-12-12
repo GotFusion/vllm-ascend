@@ -29,23 +29,30 @@ class AvsgDecodeOwners:
             return None
         n = batch.num_reqs
         req_ids = batch.req_ids[:n]
+        scheduled = batch.num_scheduled_tokens[:n]
+        # PD can tag the last prompt-token recompute as decode for graph dispatch.
+        prefilling = batch.is_prefilling_np[:n] | (batch.num_computed_prefill_tokens_np[:n] < batch.prefill_len_np[:n])
         if (
             not eager
             or not 0 < n <= self.MAX_BATCH
-            or batch.num_tokens != n
-            or batch.is_prefilling_np[:n].any()
-            # PD can classify a final prompt-token recompute as decode for graph dispatch.
-            or (batch.num_computed_prefill_tokens_np[:n] < batch.prefill_len_np[:n]).any()
-            or not (batch.num_scheduled_tokens[:n] == 1).all()
+            or batch.num_tokens != scheduled.sum()
+            or (scheduled <= 0).any()
+            or (scheduled[~prefilling] != 1).any()
         ):
             for req_id in req_ids:
                 self.remove_request(req_id)
             return None
 
         owners = []
-        for req_id, position in zip(req_ids, batch.num_computed_tokens_np[:n]):
+        for row, req_id in enumerate(req_ids):
+            if prefilling[row]:
+                self.remove_request(req_id)
+                continue
+            position = int(batch.num_computed_tokens_np[row])
             previous = self._requests.get(req_id)
             owner = previous[0] if previous is not None and previous[1] == position else next(self._generations)
-            self._requests[req_id] = owner, int(position) + 1
+            self._requests[req_id] = owner, position + 1
             owners.append(owner)
-        return tuple(owners)
+        # Mixed batches use separate staging. Advance continuing requests above
+        # so their last hot pages are still usable at the next pure decode.
+        return tuple(owners) if len(owners) == n else None

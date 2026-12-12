@@ -23,8 +23,9 @@ pytestmark = [
 ]
 
 
+@pytest.mark.parametrize("storage_page", [PAGE, 2 * PAGE])
 @pytest.mark.parametrize("mode", [FP8, MXFP4], ids=["fp8", "mxfp4"])
-def test_two_requests_reuse_and_reset_hot_kv(monkeypatch, mode):
+def test_two_requests_reuse_and_reset_hot_kv(monkeypatch, mode, storage_page):
     case = Case(2, 1, AVSG_SELECTION_TOKENS, length=256, steps=1, quant_mode=mode)
     generator = torch.Generator().manual_seed(524)
     indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
@@ -34,7 +35,9 @@ def test_two_requests_reuse_and_reset_hot_kv(monkeypatch, mode):
     indexer.c8_k_cache_dtype, indexer.c8_k_scale_cache_dtype = torch.float8_e4m3fn, torch.float32
     indexer.c4_k_op_dtype, indexer.c4_k_scale_cache_dtype = torch_npu.float4_e2m1fn_x2, torch.float8_e8m0fnu
     key_scale = case.key_scale.unsqueeze(2) if mode == FP8 else case.key_scale
-    indexer.k_cache = SimpleNamespace(kv_cache=(case.key, key_scale))
+    key = case.key.view(-1, storage_page, *case.key.shape[2:])
+    key_scale = key_scale.view(-1, storage_page, *key_scale.shape[2:])
+    indexer.k_cache = SimpleNamespace(kv_cache=(key, key_scale))
     indexer.q_hadamard = torch.eye(DIM, dtype=torch.bfloat16).npu()
     projected_q = torch.randn(2, case.heads, DIM, generator=generator, dtype=torch.bfloat16).npu()
     quant_q, q_scale = indexer._quantize_li_tensor(projected_q)

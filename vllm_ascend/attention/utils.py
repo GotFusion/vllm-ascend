@@ -47,6 +47,21 @@ MLAPO_MAX_SUPPORTED_TOKENS = 1024
 MLA_FLASH_SUPPORTED_Q_HEADS = frozenset((8, 12, 64, 96))
 
 
+def _view_cache_as_operator_pages(cache: torch.Tensor, block_size: int) -> torch.Tensor:
+    """Expose oversized contiguous storage pages at operator block granularity."""
+    storage_block_size = cache.shape[1]
+    if storage_block_size == block_size:
+        return cache
+    if storage_block_size % block_size:
+        raise ValueError(
+            f"Sparse MLA storage block size {storage_block_size} is not divisible by operator block size {block_size}."
+        )
+    try:
+        return cache.view(-1, block_size, *cache.shape[2:])
+    except RuntimeError as err:
+        raise ValueError("Sparse MLA oversized storage pages must support a zero-copy operator-page view.") from err
+
+
 def supports_strided_mla_cache(
     vllm_config: VllmConfig,
     attn_module: AttentionLayerBase | None,

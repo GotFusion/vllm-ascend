@@ -36,9 +36,33 @@ def test_decode_owner_tracks_request_across_reorder_rollback_and_id_reuse():
     assert replacement > rolled_back
 
 
+@pytest.mark.parametrize("prompt_chunk", [1, 64])
+def test_mixed_prefill_preserves_only_the_continuing_decode_request(prompt_chunk):
+    owners = AvsgDecodeOwners()
+    a, b = owners.prepare(batch(["a", "b"], [90, 100]), eager=True, dummy=False)
+    owners.remove_request("a")
+    mixed = batch(["b", "c"], [101, 0], [1, prompt_chunk], [False, True])
+    assert owners.prepare(mixed, eager=True, dummy=False) is None
+    continued, c = owners.prepare(batch(["b", "c"], [102, prompt_chunk]), eager=True, dummy=False)
+    assert continued == b and c not in (a, b)
+
+
+def test_rewound_decode_request_in_mixed_batch_starts_a_new_generation():
+    owners = AvsgDecodeOwners()
+    (original,) = owners.prepare(batch(["b"], [100]), eager=True, dummy=False)
+    mixed = batch(["c", "b"], [0, 88], [10, 1], [True, False])
+    assert owners.prepare(mixed, eager=True, dummy=False) is None
+    (resumed,) = owners.prepare(batch(["b"], [89]), eager=True, dummy=False)
+    assert resumed != original
+
+
 @pytest.mark.parametrize(
     ("scheduled", "prefilling", "eager"),
-    [([1, 1], [True, False], True), ([2, 0], [False, False], True), ([1, 1], [False, False], False)],
+    [
+        ([2, 0], [False, False], True),
+        ([1, 2], [False, False], True),
+        ([1, 1], [False, False], False),
+    ],
 )
 def test_incompatible_real_batch_expires_its_hot_state(scheduled, prefilling, eager):
     owners = AvsgDecodeOwners()
@@ -59,10 +83,13 @@ def test_dummy_preserves_live_owner_and_failed_forward_requires_new_owner():
 
 def test_pd_prompt_tail_classified_as_decode_for_dispatch_is_still_prefill():
     owners = AvsgDecodeOwners()
+    old = owners.prepare(batch(["decode", "pd-prompt-tail"], [31, 62]), eager=True, dummy=False)
     prompt_tail = batch(["decode", "pd-prompt-tail"], [32, 63])
     prompt_tail.prefill_len_np[:] = [16, 64]
     prompt_tail.num_computed_prefill_tokens_np[:] = [16, 63]
     assert owners.prepare(prompt_tail, eager=True, dummy=False) is None
+    current = owners.prepare(batch(["decode", "pd-prompt-tail"], [33, 64]), eager=True, dummy=False)
+    assert current[0] == old[0] and current[1] != old[1]
 
 
 @pytest.mark.parametrize("size", [0, 129])

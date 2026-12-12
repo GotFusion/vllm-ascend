@@ -572,8 +572,9 @@ def test_c4_a5_selector_operator_contract(monkeypatch, query_lengths, key_length
     assert select_op.call_args.kwargs["block_table"] is metadata.block_table
 
 
+@pytest.mark.parametrize("storage_page", [128, 256])
 @pytest.mark.parametrize("mode", [1, 5])
-def test_avsg_q1_selects_whole_batch_with_persistent_cache(monkeypatch, mode):
+def test_avsg_q1_selects_whole_batch_with_persistent_cache(monkeypatch, mode, storage_page):
     batch, padded, heads, page = 3, 4, 16, 128
     indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     torch.nn.Module.__init__(indexer)
@@ -585,8 +586,12 @@ def test_avsg_q1_selects_whole_batch_with_persistent_cache(monkeypatch, mode):
     width = 64 if mode == 5 else 128
     scale_dtype = torch.float8_e8m0fnu if mode == 5 else torch.float32
     scale_shape = (2, 2) if mode == 5 else (1,)
-    key = torch.empty(8, page, 1, width, dtype=dtype)[1::2]
-    key_scale = torch.empty(8, page, 1, *scale_shape, dtype=scale_dtype)[1::2]
+    if storage_page == page:
+        key = torch.empty(8, page, 1, width, dtype=dtype)[1::2]
+        key_scale = torch.empty(8, page, 1, *scale_shape, dtype=scale_dtype)[1::2]
+    else:
+        key = torch.empty(2, storage_page, 1, width, dtype=dtype)
+        key_scale = torch.empty(2, storage_page, 1, *scale_shape, dtype=scale_dtype)
     indexer.k_cache = SimpleNamespace(kv_cache=(key, key_scale))
     query = torch.empty(padded * heads, width, dtype=dtype)
     q_scale = torch.empty((padded, heads, 2, 2) if mode == 5 else (padded * heads,), dtype=scale_dtype)
@@ -605,9 +610,16 @@ def test_avsg_q1_selects_whole_batch_with_persistent_cache(monkeypatch, mode):
     q, k, w, qs, ks, cu_q, k_lens, cold_pages, hot_pages, state, actual_mode = fused.call_args.args
     assert (actual_mode, fused.call_args.kwargs) == (mode, {"topk": 2048})
     assert q.shape == (batch, heads, width) and q.data_ptr() == query.data_ptr()
-    assert k is key and ks.data_ptr() == key_scale.data_ptr() and ks.stride(0) == key_scale.stride(0)
+    assert k.shape == (4, page, 1, width)
+    assert k.data_ptr() == key.data_ptr() and ks.data_ptr() == key_scale.data_ptr()
+    if storage_page == page:
+        assert k is key and ks.stride(0) == key_scale.stride(0)
+    else:
+        # Page 3 is the second half of scheduler page 1.
+        assert k[3, 0].data_ptr() == key[1, page].data_ptr()
+        assert ks[3, 0].data_ptr() == key_scale[1, page].data_ptr()
     assert qs.shape == ((batch, heads, 2, 2) if mode == 5 else (batch, heads))
-    assert ks.shape == (key_scale.shape if mode == 5 else key_scale.shape[:-1])
+    assert ks.shape == ((4, page, 1, 2, 2) if mode == 5 else (4, page, 1))
     assert qs.data_ptr() == q_scale.data_ptr() and qs.dtype == ks.dtype == scale_dtype
     torch.testing.assert_close(w, weights[:batch].float())
     torch.testing.assert_close(cold_pages, full)
