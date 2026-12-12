@@ -200,6 +200,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
 
     CUSTOM_OPS_ARRAY=(
         "avsg_match"
+        "fused_quant_lightning_indexer_avsg_match"
         "sparse_flash_attention_vllm"
         "chunk_gated_delta_rule_fwd_h_vllm"
         "scatter_nd_update_sk"

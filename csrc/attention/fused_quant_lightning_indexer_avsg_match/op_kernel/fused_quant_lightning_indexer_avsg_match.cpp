@@ -1,0 +1,181 @@
+/*
+ * Licensed under the CANN Open Software License Agreement Version 2.0.
+ * See ../LICENSE.
+ */
+#include <type_traits>
+
+#include "kernel_operator.h"
+#include "lib/matmul_intf.h"
+
+using QLIV2TilingData = FusedQuantLightningIndexerAvsgMatchTilingData;
+
+#include "avsg_decode_inputs.h"
+#include "avsg_match/avsg_match_epilogue.h"
+#include "avsg_v2_scheduler.h"
+#include "qli_v2/arch35/quant_lightning_indexer_v2_kernel_arch35.h"
+
+namespace {
+using namespace AscendC;
+template <typename Input, typename QK, typename Descale, int Mode>
+using Indexer = QLIV2Kernel::QLIV2Preload<
+    QLIV2Common::QLIV2Type<Input, Input, QK, uint16_t, int32_t, true, QLIV2Common::LI_LAYOUT::TND,
+                           QLIV2Common::LI_LAYOUT::PA_BBND, Descale, float, Mode>>;
+using Fp8 = Indexer<fp8_e4m3fn_t, float, float, QLIV2Common::QUANT_MODE_FP8>;
+using MxFp4 = Indexer<fp4x2_e2m1_t, bfloat16_t, fp8_e8m0_t, QLIV2Common::QUANT_MODE_MXFP4>;
+using MxFp8 = Indexer<fp8_e4m3fn_t, float, fp8_e8m0_t, QLIV2Common::QUANT_MODE_MXFP8>;
+using Lengths = avsg_v2::SequenceLengths<const __gm__ int32_t*>;
+
+// Standalone OPP test builds exercise alternative transports with the same Torch ABI.
+#if defined(AVSG_TEST_HANDOFF_MODE)
+static_assert(AVSG_TEST_HANDOFF_MODE == 1 || AVSG_TEST_HANDOFF_MODE == 2,
+              "test handoff mode must be 1 (GM) or 2 (four rows in UB)");
+constexpr bool FORCE_GM = AVSG_TEST_HANDOFF_MODE == 1;
+constexpr bool RETAIN_FOUR = AVSG_TEST_HANDOFF_MODE == 2;
+#else
+constexpr bool FORCE_GM = false;
+constexpr bool RETAIN_FOUR = false;
+#endif
+
+__aicore__ inline void MarkInvalidCounts(GM_ADDR result, uint32_t count)
+{
+    GlobalTensor<int32_t> output;
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(result), count);
+    for (uint32_t i = 0; i < count; ++i) {
+        output.SetValue(i, -1);
+    }
+    DataCacheCleanAndInvalid<int32_t, CacheLine::ENTIRE_DATA_CACHE, DcciDst::CACHELINE_OUT>(output);
+}
+
+struct LocalRequests {
+    uint8_t requests[avsg_v2::kMaxBatch];
+    uint32_t count = 0, retainedRows = 0;
+    bool hasGmRows = false;
+};
+
+struct CollectRequests {
+    LocalRequests* local;
+    uint32_t aiv;
+
+    __aicore__ inline void operator()(const avsg_v2::MatchPlan& match)
+    {
+        const uint32_t rows = FORCE_GM ? 0 : match.retainedRows;
+        // The global decision must agree even on cores that do not run Match.
+        local->hasGmRows |= rows == 0;
+        if (match.matchAiv == aiv) {
+            local->requests[local->count++] = static_cast<uint8_t>(match.batch);
+            local->retainedRows = rows;
+        }
+    }
+};
+
+template <typename LiKernel>
+__aicore__ inline void RunQuantized(
+    GM_ADDR query, GM_ADDR key, GM_ADDR weights, GM_ADDR queryScale, GM_ADDR keyScale,
+    GM_ADDR queryBoundaries, GM_ADDR keyLengths, GM_ADDR fullBlockTable, GM_ADDR hotBlockTable, GM_ADDR status,
+    GM_ADDR usedQueryRows, GM_ADDR keyResidual, GM_ADDR slots, GM_ADDR hits, GM_ADDR copyMapping, GM_ADDR copyCount,
+    GM_ADDR statusOut, GM_ADDR workspace, const QLIV2TilingData& shape)
+{
+    using namespace AscendC;
+    TPipe pipe;
+    if (workspace == nullptr || GetUserWorkspace(workspace) == nullptr) {
+        return;
+    }
+
+    uint32_t cube = GetBlockIdx(), lane = 0;
+    if ASCEND_IS_AIV {
+        lane = cube % 2;
+        cube /= 2;
+    }
+    const Lengths lengths{reinterpret_cast<const __gm__ int32_t*>(queryBoundaries),
+                          reinterpret_cast<const __gm__ int32_t*>(keyLengths),
+                          reinterpret_cast<const __gm__ int32_t*>(usedQueryRows),
+                          reinterpret_cast<const __gm__ int32_t*>(keyResidual)};
+    const avsg_v2::Config config{shape.bSize, shape.tSize, shape.gSize, shape.sparseCount, shape.usedCoreNum,
+                                 shape.cmpRatio, RETAIN_FOUR ? avsg_v2::Q4Mode::RetainFour
+                                                            : avsg_v2::Q4Mode::ParallelRows,
+                                 avsg_v2::QuantizedStripePolicy<std::is_same_v<LiKernel, Fp8>>()};
+    avsg_v2::CorePlan plan;
+    LocalRequests local;
+    const auto inputs = avsg_v2::InspectDecodeInputs<std::is_same_v<LiKernel, Fp8>>(lengths, shape);
+    if (!inputs.valid ||
+        !avsg_v2::BuildSchedule(config, lengths, cube, lane, plan, CollectRequests{&local, 2 * cube + lane})) {
+        if ASCEND_IS_AIV {
+            if (GetBlockIdx() == 0) {
+                MarkInvalidCounts(hits, shape.bSize);
+                MarkInvalidCounts(copyCount, shape.tSize);
+            }
+        }
+        return;
+    }
+
+    GM_ADDR sparseIndices = GetUserWorkspace(workspace);
+    GM_ADDR liWorkspace = sparseIndices + uint64_t(shape.tSize) * shape.sparseCount * sizeof(int32_t);
+    avsg_fusion::LocalTopkRow localRow;
+    avsg_fusion::LocalTopkRow* retained = nullptr;
+    if constexpr (FORCE_GM) {
+        plan.reduction.retainedRows = 0;
+    }
+    if ASCEND_IS_AIV {
+        if (local.retainedRows != 0) {
+            localRow.Init(pipe, shape.sparseCount, shape.ubBytes, lengths.Prefix(local.requests[0]), local.retainedRows);
+            retained = &localRow;
+        }
+    }
+    {
+        LiKernel indexer;
+        indexer.Init(query, key, weights, queryScale, keyScale, queryBoundaries, usedQueryRows, keyLengths,
+                     keyResidual, fullBlockTable, sparseIndices, liWorkspace, &shape, &pipe, plan, retained,
+                     inputs.disableKeyL2);
+        indexer.Process();
+    }
+
+    if (local.hasGmRows) {
+        if ASCEND_IS_AIV {
+            const auto event = static_cast<event_t>(pipe.FetchEventID(HardEvent::MTE3_S));
+            SetFlag<HardEvent::MTE3_S>(event);
+            WaitFlag<HardEvent::MTE3_S>(event);
+        }
+        // A request may receive rows from several reducers. Publish all their
+        // DMA writes before its single Match owner reads the ordered indices.
+        SyncAll<false>();
+    }
+    if ASCEND_IS_AIV {
+        if (local.count != 0) {
+            PipeBarrier<PIPE_ALL>();
+            if (retained != nullptr) {
+                retained->scratch.Reset();
+            } else {
+                pipe.Reset();
+            }
+            AvsgMatchNs::RunAvsgMatch(&pipe, hotBlockTable, status, statusOut, sparseIndices, slots, fullBlockTable,
+                                      lengths, shape.cmpRatio, hits, copyMapping, copyCount,
+                                      shape.maxBlockNumPerBatch, shape.blockSize, shape.blockShift, shape.sparseCount,
+                                      shape.capacity, shape.ubBytes, local.requests, local.count, retained);
+        }
+    }
+}
+} // namespace
+
+extern "C" __global__ __aicore__ void fused_quant_lightning_indexer_avsg_match(
+    GM_ADDR query, GM_ADDR key, GM_ADDR weights, GM_ADDR queryScale, GM_ADDR keyScale,
+    GM_ADDR queryBoundaries, GM_ADDR keyLengths, GM_ADDR fullBlockTable, GM_ADDR hotBlockTable, GM_ADDR status,
+    GM_ADDR usedQueryRows, GM_ADDR keyResidual, GM_ADDR slots, GM_ADDR hits, GM_ADDR copyMapping, GM_ADDR copyCount,
+    GM_ADDR statusOut, GM_ADDR workspace, GM_ADDR tiling)
+{
+    using namespace AscendC;
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    GET_TILING_DATA_WITH_STRUCT(FusedQuantLightningIndexerAvsgMatchTilingData, shape, tiling);
+    if (TILING_KEY_IS(1112)) {
+        RunQuantized<Fp8>(query, key, weights, queryScale, keyScale, queryBoundaries, keyLengths, fullBlockTable,
+                          hotBlockTable, status, usedQueryRows, keyResidual, slots, hits, copyMapping, copyCount,
+                          statusOut, workspace, shape);
+    } else if (TILING_KEY_IS(5112)) {
+        RunQuantized<MxFp4>(query, key, weights, queryScale, keyScale, queryBoundaries, keyLengths, fullBlockTable,
+                            hotBlockTable, status, usedQueryRows, keyResidual, slots, hits, copyMapping, copyCount,
+                            statusOut, workspace, shape);
+    } else if (TILING_KEY_IS(3112)) {
+        RunQuantized<MxFp8>(query, key, weights, queryScale, keyScale, queryBoundaries, keyLengths, fullBlockTable,
+                            hotBlockTable, status, usedQueryRows, keyResidual, slots, hits, copyMapping, copyCount,
+                            statusOut, workspace, shape);
+    }
+}

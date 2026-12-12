@@ -1,0 +1,28 @@
+Ascend 950 QuantLightningIndexerV2 (arch35)
+Source: https://gitcode.com/cann/ops-transformer
+Revision: 9bbc6210ea0f39539d84f7994ad28944bf0c0093
+License: CANN Open Software License Agreement Version 2.0 (../../LICENSE).
+
+arch35/ contains the regular device kernel, Cube, Vector and vector-function
+headers from attention/quant_lightning_indexer_v2/op_kernel/arch35/.
+arch35/common/ comes from attention/lightning_indexer_v2/op_kernel/arch35/common/.
+The relative includes of the shared headers have been adjusted for this layout.
+
+Local integration changes:
+- QLIV2Preload consumes the fused device scheduler's inclusive split, reduction
+  and workspace layout. All Vector lanes publish their stripes or partial TopK
+  before the assigned reducer consumes the shared scores or LD candidates.
+- Cube and Vector use the same M tile capacity derived from the query head
+  count. The 950 decode Cube's 256-key L1 prefetch remains upstream behavior.
+- Vector scratch can share a retained-row pool. Final owners deliver the
+  ordered indices to Match in UB. Other producers publish to GM. LD sizes its
+  gather window against the remaining UB and addresses strided shard rows.
+- FP8 decode bypasses L2 for Cube key reads on batches of 16 or 32 with
+  65,536 actual keys per request, one or four queries, and dense page strides.
+  Other shapes and MX modes use the upstream policy. Standalone test builds
+  override both decisions with AVSG_TEST_CACHE_HINT (bit 0 for the key,
+  bit 1 for the FP8 key scale).
+- MXFP4 and MXFP8 retain upstream's paired E8M0 GM loads and Load2DMX.
+  The page stride sent to the MXFP4 Cube is measured in packed bytes.
+  The MX Vector receives weights and QK from Cube without Vector descale
+  buffers. MXFP4 binds the BF16 temporary view passed to its reduction VF.

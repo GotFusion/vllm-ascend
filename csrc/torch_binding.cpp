@@ -43,6 +43,7 @@
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #ifdef VLLM_ASCEND_ENABLE_AVSG_MATCH
 #include "attention/avsg_match/avsg_match_torch_adpt.h"
+#include "attention/fused_quant_lightning_indexer_avsg_match/fused_quant_lightning_indexer_avsg_match_torch_adpt.h"
 #endif
 #include "attention/sparse_flash_mla/sparse_flash_mla_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
@@ -2721,6 +2722,11 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
             "Tensor full_q_actual_seq, int selection_topk_block_size, int kv_block_size) -> (Tensor, Tensor, Tensor)");
     ops.impl("npu_avsg_match", c10::DispatchKey::PrivateUse1, &vllm_ascend::avsg_match);
     ops.impl("npu_avsg_match", c10::DispatchKey::Meta, &vllm_ascend::avsg_match_outputs);
+    ops.def(vllm_ascend::avsg::kFusedQuantIndexerMatchSchema);
+    ops.impl("npu_fused_quant_lightning_indexer_avsg_match", torch::kPrivateUse1,
+             &vllm_ascend::avsg::fused_quant_lightning_indexer_avsg_match);
+    ops.impl("npu_fused_quant_lightning_indexer_avsg_match", torch::kMeta,
+             &vllm_ascend::avsg::prepare_avsg_match_outputs);
 #endif
     ops.def("get_npu_view_from_cpu_tensor(Tensor cpu_tensor) -> Tensor?");
     ops.impl("get_npu_view_from_cpu_tensor", c10::DispatchKey::CompositeExplicitAutograd,
