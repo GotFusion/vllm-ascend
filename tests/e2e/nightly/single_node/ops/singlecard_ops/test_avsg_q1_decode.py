@@ -69,14 +69,18 @@ def make_attention(monkeypatch, case, cold):
     return impl
 
 
-@pytest.mark.parametrize(("storage_page", "sparse"), [(PAGE, False), (2 * PAGE, False), (2 * PAGE, True)])
+@pytest.mark.parametrize(
+    ("storage_page", "history"),
+    [(PAGE, 256), (2 * PAGE, 256), (2 * PAGE, TOPK + 2 * PAGE), (2 * PAGE, AVSG_SELECTION_TOKENS + 2 * PAGE)],
+)
 @pytest.mark.parametrize("mode", [FP8, MXFP4], ids=["fp8", "mxfp4"])
-def test_two_requests_reuse_and_reset_hot_kv(monkeypatch, mode, storage_page, sparse):
-    case = Case(2, 1, AVSG_SELECTION_TOKENS, length=TOPK + 4 * PAGE if sparse else 256, steps=0, quant_mode=mode)
+def test_two_requests_reuse_and_reset_hot_kv(monkeypatch, mode, storage_page, history):
+    sparse = history > TOPK
+    case = Case(2, 1, AVSG_SELECTION_TOKENS, length=history + 2 * PAGE if sparse else history, steps=0, quant_mode=mode)
     generator = torch.Generator().manual_seed(524)
-    starts = (PAGE, 2 * PAGE)
     if sparse:
         # Exactly TOPK positive keys, with the selected range shifting by one page.
+        starts = (history - TOPK - PAGE, history - TOPK)
         install_topk_groups(case, starts)
     indexer = make_indexer(case, storage_page)
     projected_q = torch.randn(2, case.heads, DIM, generator=generator, dtype=torch.bfloat16)
@@ -95,9 +99,9 @@ def test_two_requests_reuse_and_reset_hot_kv(monkeypatch, mode, storage_page, sp
     if sparse:
         overlap = TOPK - PAGE
         steps = [
-            ((a, b), (2304, 2305), (0, 0)),
-            ((a, b), (2305, 2306), (overlap, overlap)),
-            ((replacement, b), (2304, 2307), (0, TOPK)),
+            ((a, b), (history, history + 1), (0, 0)),
+            ((a, b), (history + 1, history + 2), (overlap, overlap)),
+            ((replacement, b), (history, history + 3), (0, TOPK)),
         ]
     for step, (owners, lengths, expected_hits) in enumerate(steps):
         selected_starts = [0, 0]
@@ -126,6 +130,9 @@ def test_two_requests_reuse_and_reset_hot_kv(monkeypatch, mode, storage_page, sp
         impl._update_indexcache_topk_indices(selection)
         shared = impl._get_indexcache_topk_indices(case.batch)
         torch.testing.assert_close(shared, selection.logical_indices())
+        if history > case.capacity:
+            # A shared layer must see IDs that cannot be represented as hot slots.
+            assert slots.cpu().max() < case.capacity <= shared.cpu().max()
         output = (
             impl._execute_sparse_flash_attention_process(
                 q_nope,
