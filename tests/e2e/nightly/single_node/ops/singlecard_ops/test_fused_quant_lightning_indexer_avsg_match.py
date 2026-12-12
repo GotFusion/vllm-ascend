@@ -43,7 +43,7 @@ EXTENDED_CASES = [
 pytestmark = [
     pytest.mark.skipif(not is_950(), reason="FP8 LI + AVSG KVMatch requires Ascend 950"),
     pytest.mark.e2e_coverage(
-        arch="", feature="", parallel="", deploy="", hardware="A5", quantization="fp8", graph_mode="eager"
+        arch="", feature="sfa_dsa", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
     ),
 ]
 

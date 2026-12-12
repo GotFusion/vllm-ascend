@@ -18,7 +18,7 @@ from .test_fused_quant_lightning_indexer_avsg_match import DIM, FP8, MXFP4, PAGE
 pytestmark = [
     pytest.mark.skipif(not is_950(), reason="G + SFA decode requires Ascend 950"),
     pytest.mark.e2e_coverage(
-        arch="", feature="", parallel="", deploy="", hardware="A5", quantization="fp8", graph_mode="eager"
+        arch="", feature="sfa_dsa", parallel="", deploy="", hardware="A5", quantization="", graph_mode="eager"
     ),
 ]
 
