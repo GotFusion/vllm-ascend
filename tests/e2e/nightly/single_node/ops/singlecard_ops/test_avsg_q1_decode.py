@@ -5,13 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch_npu
 
 from vllm_ascend.attention.avsg_decode import AvsgQ1Selection
 from vllm_ascend.attention.avsg_transport import AVSG_SELECTION_TOKENS, AvsgTransport
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.sfa_avsg import AscendAvsgSFAImpl
 from vllm_ascend.device.device_config import is_950
 
-from .test_fused_quant_lightning_indexer_avsg_match import PAGE, Case
+from .test_fused_quant_lightning_indexer_avsg_match import DIM, FP8, MXFP4, PAGE, Case
 
 pytestmark = [
     pytest.mark.skipif(not is_950(), reason="G + SFA decode requires Ascend 950"),
@@ -21,9 +23,21 @@ pytestmark = [
 ]
 
 
-def test_two_requests_reuse_and_reset_hot_kv(monkeypatch):
-    case = Case(2, 1, AVSG_SELECTION_TOKENS, length=256, steps=1)
+@pytest.mark.parametrize("mode", [FP8, MXFP4], ids=["fp8", "mxfp4"])
+def test_two_requests_reuse_and_reset_hot_kv(monkeypatch, mode):
+    case = Case(2, 1, AVSG_SELECTION_TOKENS, length=256, steps=1, quant_mode=mode)
     generator = torch.Generator().manual_seed(524)
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(indexer)
+    indexer.n_head, indexer.head_dim, indexer.topk_tokens = case.heads, DIM, case.topk
+    indexer.enable_sparse_li_c8, indexer.enable_sparse_li_c4 = mode == FP8, mode == MXFP4
+    indexer.c8_k_cache_dtype, indexer.c8_k_scale_cache_dtype = torch.float8_e4m3fn, torch.float32
+    indexer.c4_k_op_dtype, indexer.c4_k_scale_cache_dtype = torch_npu.float4_e2m1fn_x2, torch.float8_e8m0fnu
+    key_scale = case.key_scale.unsqueeze(2) if mode == FP8 else case.key_scale
+    indexer.k_cache = SimpleNamespace(kv_cache=(case.key, key_scale))
+    indexer.q_hadamard = torch.eye(DIM, dtype=torch.bfloat16).npu()
+    projected_q = torch.randn(2, case.heads, DIM, generator=generator, dtype=torch.bfloat16).npu()
+    quant_q, q_scale = indexer._quantize_li_tensor(projected_q)
     cold = tuple(torch.randn(4, PAGE, 1, dim, dtype=torch.bfloat16, generator=generator) for dim in (512, 64))
     main_pages = case.full_pages.roll(1, dims=1)  # Main KV and index K use different physical page IDs.
     main_table = main_pages.npu()
@@ -64,9 +78,10 @@ def test_two_requests_reuse_and_reset_hot_kv(monkeypatch):
                 tensor[main_pages[0].long()] += 1
         device_cold = tuple(t.npu() for t in cold)
         batch = transport.prepare_decode(0, owners)
-        case.hot_table, case.status = batch.table, batch.status
         case.k_lens = case.k_lens.new_tensor(lengths)
-        slots, hits, mapping, counts = case.run(case.queries[0])
+        slots, hits, mapping, counts = indexer.select_avsg_q1(
+            quant_q, case.weights, q_scale, case.q_prefix, case.k_lens, case.full_table, batch.table, batch.status
+        )
         assert hits.cpu().tolist() == list(expected_hits)
         assert counts.flatten().cpu().tolist() == [length - hit for length, hit in zip(lengths, expected_hits)]
         output = (
