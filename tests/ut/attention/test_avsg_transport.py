@@ -148,7 +148,7 @@ def test_decode_reuses_only_immutable_routes(transport):
     owners = [object() for _ in range(8)]
     assert adapter.set_decode_budget(0, 16384) == 0
     assert adapter.prepare_decode(0, owners) is None
-    adapter.set_decode_budget(1 << 30, 16384)
+    full_budget = adapter.set_decode_budget(1 << 30, 16384)
     first = adapter.prepare_decode(0, owners[:1])
     dense = adapter.prepare_decode(0, owners)
     other = adapter.prepare_decode(3, owners)
@@ -164,6 +164,12 @@ def test_decode_reuses_only_immutable_routes(transport):
     assert subset.rows.tolist() == [7, 1]
     torch.testing.assert_close(subset.table, expected[[7, 1]])
     torch.testing.assert_close(dense.table, expected)
+    # A smaller admission limit does not move an already allocated owner's pages.
+    adapter.set_decode_budget(full_budget - 1, 16384)
+    assert 0 < adapter.decode_capacity < len(owners)
+    retained = adapter.prepare_decode(0, [owners[-1]])
+    assert retained.rows.tolist() == [7]
+    torch.testing.assert_close(retained.table, expected[7:])
 
 
 def test_decode_hot_rows_follow_request_lifetime_and_layer(transport):

@@ -209,8 +209,9 @@ class AvsgTransport:
             row_ids = self._decode_rows[: len(rows)]
             table = self._decode_pages[: len(rows)]
         else:
+            # A retained row can be above a subsequently reduced admission limit.
             row_ids = torch.tensor(rows, device=layer.status.device, dtype=torch.long)
-            table = self._decode_pages.index_select(0, row_ids)
+            table = row_ids.int().unsqueeze(1) * self.selection_block_table.shape[1] + self.selection_block_table
         return AvsgDecodeBatch(table, layer.status.index_select(0, row_ids), row_ids)
 
     def gather_decode(
