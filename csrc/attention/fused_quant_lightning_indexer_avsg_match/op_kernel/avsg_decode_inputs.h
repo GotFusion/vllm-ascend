@@ -23,6 +23,17 @@ constexpr int kCacheHintOverride = -1;
 #endif
 constexpr bool kDisableKeyScaleL2 = kCacheHintOverride >= 0 && (kCacheHintOverride & 2) != 0;
 
+// On an L1 miss, cap only the transfer. Buffer sizes and strides stay fixed.
+// Use the full request length, even when this Cube owns just its last tile.
+template <bool Fp8Family, bool MxFp4>
+AVSG_DECODE_INLINE uint64_t KeyPrefetchLimit(uint64_t batchSize, uint32_t actualQ, uint64_t blockTokens)
+{
+    constexpr uint32_t shortRows = 4;
+    constexpr uint64_t shortLoad = 256;
+    const bool singleShort = Fp8Family && batchSize == 1 && actualQ > 0 && actualQ <= shortRows;
+    return (singleShort || (MxFp4 && actualQ == shortRows)) ? shortLoad : blockTokens;
+}
+
 struct DecodeInputs {
     bool valid;
     bool disableKeyL2;

@@ -882,6 +882,39 @@ void CheckExtendedCases(RunCounts& count)
     Verify(mixed, MakeConfig(mixed, 64, 1, 2048, 2, Q4Mode::ParallelRows), count);
 }
 
+void CheckKeyPrefetch()
+{
+    const auto fp8 = KeyPrefetchLimit<true, false>;
+    const auto mxFp4 = KeyPrefetchLimit<false, true>;
+    for (uint32_t q = 0; q <= 8; ++q) {
+        CHECK(fp8(1, q, 512) == (q >= 1 && q <= 4 ? 256 : 512));
+        for (uint32_t batch : {1U, 2U, 32U}) {
+            if (batch != 1) {
+                CHECK(fp8(batch, q, 512) == 512);
+            }
+            CHECK(mxFp4(batch, q, 512) == (q == 4 ? 256 : 512));
+        }
+    }
+
+    // A padded 8-row span can have 4, 8 or zero live queries. Exercise both
+    // the explicit length and prefix-only paths across query and key tiles.
+    Shape padded;
+    padded.Add(8, 4, 1024);
+    SequenceLengths<const int32_t*> lengths{padded.prefix.data(), padded.keys.data(), padded.used.data()};
+    const auto split = ReferenceTiles(padded, 8192, 1); // Synthetic two-row S1 tiles.
+    CHECK(!split.empty() && split.back().m == 1);
+    for (const auto& tile : split) {
+        CHECK(fp8(1, lengths.UsedQ(tile.batch), 512) == 256);
+    }
+    lengths.seqUsedQ = nullptr;
+    padded.used[0] = 8;
+    const auto tail = ReferenceTiles(padded, 2048, 1);
+    CHECK(!tail.empty() && tail.back().m == 1);
+    CHECK(fp8(1, lengths.UsedQ(tail.back().batch), 512) == 512);
+    padded.used[0] = 0;
+    CHECK(ReferenceTiles(padded, 2048, 1).empty());
+}
+
 void CheckDecodeCacheHints()
 {
     struct Tiling {
@@ -1125,6 +1158,7 @@ int main()
         CheckSingleRowMatchLanes();
         CheckHead64Handoff();
         CheckQuantizedStripePolicy(count);
+        CheckKeyPrefetch();
         CheckDecodeCacheHints();
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "
