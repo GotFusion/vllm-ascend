@@ -154,9 +154,18 @@ class AvsgTransport:
         # Reserve runtime scratch for the CANN call in addition to its score/merge data.
         kernel_bytes += 32 * 1024**2
         # Growing one layer may briefly keep its previous (at most B-1 rows) allocation alive.
-        row_bytes = (len(self._decode_layer_ids) + 1) * hot_bytes + step_bytes
+        pages = AVSG_SELECTION_TOKENS // self._block_size
+        route_bytes = torch.long.itemsize + pages * torch.int32.itemsize
+        row_bytes = (len(self._decode_layer_ids) + 1) * hot_bytes + step_bytes + route_bytes
         self.decode_capacity = min(
             self._max_decode_requests, max(0, available_bytes - kernel_bytes + hot_bytes) // row_bytes
+        )
+        # The hot-page layout is identical across layers. Only the layer's owners
+        # and status change between steps. Prepare the dense route once on device.
+        device = self._source_kv.device
+        self._decode_rows = torch.arange(self.decode_capacity, dtype=torch.long, device=device)
+        self._decode_pages = torch.arange(self.decode_capacity * pages, dtype=torch.int32, device=device).view(
+            self.decode_capacity, pages
         )
         return kernel_bytes + self.decode_capacity * row_bytes - hot_bytes if self.decode_capacity else 0
 
@@ -196,8 +205,12 @@ class AvsgTransport:
                 layer.owners[row] = owner
                 layer.status[row].fill_(-1)
             rows.append(row)
-        row_ids = torch.tensor(rows, device=layer.status.device, dtype=torch.long)
-        table = row_ids.int().unsqueeze(1) * self.selection_block_table.shape[1] + self.selection_block_table
+        if rows == list(range(len(rows))):
+            row_ids = self._decode_rows[: len(rows)]
+            table = self._decode_pages[: len(rows)]
+        else:
+            row_ids = torch.tensor(rows, device=layer.status.device, dtype=torch.long)
+            table = self._decode_pages.index_select(0, row_ids)
         return AvsgDecodeBatch(table, layer.status.index_select(0, row_ids), row_ids)
 
     def gather_decode(

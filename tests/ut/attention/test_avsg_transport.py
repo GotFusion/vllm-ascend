@@ -72,6 +72,8 @@ class MemoryPeer:
 
 @pytest.fixture
 def transport(tmp_path, monkeypatch, request):
+    max_tokens, slots = getattr(request, "param", (4, 8192))
+    monkeypatch.setattr(sys.modules[AvsgTransport.__module__], "AVSG_SELECTION_TOKENS", slots)
     peer = MemoryPeer()
     # Load the vendored wire-format validator without importing its NPU extension.
     package = ModuleType("avsg_urma")
@@ -124,7 +126,7 @@ def transport(tmp_path, monkeypatch, request):
         block_size=128,
         kv_dim=2,
         rope_dim=1,
-        max_tokens=getattr(request, "param", 4),
+        max_tokens=max_tokens,
         dtype=torch.float16,
         decode_layer_ids=(0, 3),
         max_decode_requests=8,
@@ -137,6 +139,31 @@ def paged_cache():
     # Both real cache components are strided views into a paged allocation.
     packed = torch.arange(256 * 3, dtype=torch.float16).reshape(2, 128, 1, 3)
     return packed[..., :2], packed[..., 2:]
+
+
+@pytest.mark.parametrize("transport", [(8, 4096), (8, 8192)], indirect=True)
+def test_decode_reuses_only_immutable_routes(transport):
+    adapter, _ = transport
+    pages = adapter.selection_block_table.shape[1]
+    owners = [object() for _ in range(8)]
+    assert adapter.set_decode_budget(0, 16384) == 0
+    assert adapter.prepare_decode(0, owners) is None
+    adapter.set_decode_budget(1 << 30, 16384)
+    first = adapter.prepare_decode(0, owners[:1])
+    dense = adapter.prepare_decode(0, owners)
+    other = adapter.prepare_decode(3, owners)
+    assert first.rows.data_ptr() == dense.rows.data_ptr() == other.rows.data_ptr()
+    assert first.table.data_ptr() == dense.table.data_ptr() == other.table.data_ptr()
+    assert dense.status.shape == (8, 2 * pages * adapter.block_size)
+    expected = torch.arange(8 * pages, dtype=torch.int32).view(8, pages)
+    torch.testing.assert_close(dense.table, expected)
+    dense.status.fill_(42)
+    assert (other.status == -1).all()
+    assert (adapter.prepare_decode(0, owners).status == -1).all()  # no successful READ yet
+    subset = adapter.prepare_decode(0, [owners[7], owners[1]])
+    assert subset.rows.tolist() == [7, 1]
+    torch.testing.assert_close(subset.table, expected[[7, 1]])
+    torch.testing.assert_close(dense.table, expected)
 
 
 def test_decode_hot_rows_follow_request_lifetime_and_layer(transport):
@@ -181,7 +208,7 @@ def test_decode_hot_rows_follow_request_lifetime_and_layer(transport):
     assert peer.session.bind_staging.call_count == 1
 
 
-@pytest.mark.parametrize("transport", [5], indirect=True)
+@pytest.mark.parametrize("transport", [(5, 8192)], indirect=True)
 def test_decode_reads_span_registered_capacity_and_poison_on_failure(transport):
     adapter, peer = transport
     owners = [object() for _ in range(5)]
