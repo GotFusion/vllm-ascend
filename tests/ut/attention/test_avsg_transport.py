@@ -3,6 +3,7 @@
 
 import importlib.util
 import json
+import math
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -278,7 +279,7 @@ def test_decode_hot_rows_follow_request_lifetime_and_layer(transport):
     first.status[0, 0] = 97
     zero = torch.zeros((1, 1), dtype=torch.int32)
     old_kv, old_rope = adapter.gather_decode(0, first, zero[0] + 1, zero.new_full((1, 1, 1, 2), -1), zero)
-    assert old_kv.shape[0] == old_rope.shape[0] == 64
+    assert old_kv.shape[0] == old_rope.shape[0] == adapter.selection_block_table.shape[1]
     assert adapter.prepare_decode(0, [b, a]).status[:, 0].tolist() == [-1, 97]
     a, b = object(), object()
     q = torch.tensor([1, 2], dtype=torch.int32)
@@ -330,7 +331,9 @@ def test_decode_reads_span_registered_capacity_and_poison_on_failure(transport):
     selected = adapter.gather_decode(0, batch, q, mapping, counts)
     for hot, reference in zip(selected, (kv, rope)):
         torch.testing.assert_close(hot.flatten(0, 1)[destinations.long()], reference.flatten(0, 1)[q.long()])
-    assert peer.session.check_graph_copy.call_count == 3  # one WRITE and two bounded READs
+    registered_rows = peer.selection[0].shape[0] * adapter.block_size
+    requests_per_read = registered_rows // mapping.shape[-2]
+    assert peer.session.check_graph_copy.call_count == 1 + math.ceil(len(owners) / requests_per_read)
     batch.status.fill_(99)
     peer.failure = "read"
     with pytest.raises(RuntimeError, match="failed transfer"):
