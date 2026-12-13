@@ -102,12 +102,20 @@ class AscendAvsgSFAImpl(AscendSFAImpl):
             return torch.zeros_like(ql_nope)
 
         full_table = attn_metadata.block_table if block_table is None else block_table
+        owners = attn_metadata.avsg_decode_owners
+        if owners and self.skip_topk:
+            shared = self.avsg_transport.get_shared_selection(self.avsg_layer_id, owners)
+            if shared is not None:
+                topk_indices = shared
         if isinstance(topk_indices, AvsgQ1Selection):
             batch = topk_indices.batch
+            # Only destinations are shared. This layer's main KV pages can differ.
             mapping = topk_indices.main_kv_mapping(full_table, attn_metadata.block_size)
             selected = self.avsg_transport.gather_decode(
                 self.avsg_layer_id, batch, actual_seq_lengths_query, mapping, topk_indices.counts
             )
+            if owners and not self.skip_topk:
+                self.avsg_transport.publish_selection(self.avsg_layer_id, owners, topk_indices)
             # Slots address the entire hot slab, even for a short cold history.
             # G marks the end of each valid selection with -1.
             capacity = batch.table.shape[1] * attn_metadata.block_size

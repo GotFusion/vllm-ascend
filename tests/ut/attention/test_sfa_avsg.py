@@ -31,6 +31,7 @@ def test_read_selected_physical_rows_per_causal_query(is_chunked):
     slots = torch.tensor(slots)
     metadata = SimpleNamespace(
         offload_dummy=False,
+        avsg_decode_owners=None,
         query_start_loc_cpu=torch.tensor(query_starts),
         num_actual_tokens=query_starts[-1],
         block_size=2,
@@ -207,6 +208,7 @@ def test_long_history_with_padded_topk_matches_selected_row_reference(selected_c
     indices.view(-1)[1 : 1 + 2 * selected_count : 2] = logical
     metadata = SimpleNamespace(
         query_start_loc_cpu=torch.tensor([0, 1]),
+        avsg_decode_owners=None,
         seq_lens_cpu=torch.tensor([kv_len]),
         block_size=block_size,
         block_table=layout,

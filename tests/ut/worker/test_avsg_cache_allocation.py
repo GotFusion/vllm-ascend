@@ -204,6 +204,7 @@ def test_avsg_worker_loads_required_kernels_with_general_custom_ops_disabled(mon
 
     layer = object.__new__(AscendAvsgSFAImpl)
     layer.avsg_layer_id = 0
+    layer.topk_indices_buffer = None
     # Only layers that can produce quantized fused selections require G at startup.
     eligible = missing == "npu_fused_quant_lightning_indexer_avsg_match"
     monkeypatch.setattr(AscendAvsgSFAImpl, "supports_fused_decode", property(lambda _: eligible))

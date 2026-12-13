@@ -7,8 +7,12 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.avsg_decode import AvsgQ1Selection
 
 # Match uses the same power-of-two selection pool as the GLM recipe.
 AVSG_SELECTION_TOKENS = 8192
@@ -49,6 +53,7 @@ class AvsgTransport:
         dtype: torch.dtype,
         decode_layer_ids: Sequence[int] = (),
         max_decode_requests: int = 0,
+        shared_sources: dict[int, int] | None = None,
     ) -> None:
         # The native extension depends on the worker's NPU runtime and patched HIXL.
         from avsg_urma import AvsgUrmaSession, RemoteCache
@@ -69,6 +74,16 @@ class AvsgTransport:
         self._block_size = block_size
         self._max_tokens = max_tokens
         self._decode_layer_ids = frozenset(decode_layer_ids)
+        if not self._decode_layer_ids.issubset(remote):
+            raise ValueError("AVSG decode requires local layers")
+        self._shared_sources = dict(shared_sources or {})
+        self._consumers: dict[int, list[int]] = {}
+        for reader, writer in self._shared_sources.items():
+            if reader not in remote or reader in self._decode_layer_ids or writer not in self._decode_layer_ids:
+                raise ValueError("AVSG shared decode requires a local reader and fused writer")
+            self._consumers.setdefault(writer, []).append(reader)
+        self._pending: dict[int, tuple[tuple[int, ...], AvsgQ1Selection]] = {}
+        self._shared_hot: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._max_decode_requests = min(max_decode_requests, max_tokens, AVSG_MAX_DECODE_BATCH)
         self.decode_capacity = 0
         self._decode_layers: dict[int, _DecodeLayer] = {}
@@ -119,6 +134,7 @@ class AvsgTransport:
 
     def close(self) -> None:
         if not self._closed:
+            self._pending.clear()
             self._session.close()
             self._closed = True
 
@@ -143,7 +159,8 @@ class AvsgTransport:
         status_bytes = 2 * AVSG_SELECTION_TOKENS * torch.int32.itemsize
         item_bytes = self._source_kv.element_size()
         kv_dim, rope_dim = self._source_kv.shape[-1], self._source_rope.shape[-1]
-        hot_bytes = AVSG_SELECTION_TOKENS * (kv_dim + rope_dim) * item_bytes + status_bytes
+        payload_bytes = AVSG_SELECTION_TOKENS * (kv_dim + rope_dim) * item_bytes
+        hot_bytes = payload_bytes + status_bytes
         # Temporary batch status, mapping/indices and the larger of the two miss payload copies.
         step_bytes = status_bytes + AVSG_DECODE_TOPK * (max(kv_dim, rope_dim) * item_bytes + 64)
         # The dummy memory profile skips fused decode. G's tiling uses up to 64
@@ -155,6 +172,8 @@ class AvsgTransport:
         kernel_bytes += 32 * 1024**2
         # Growing one layer may briefly keep its previous (at most B-1 rows) allocation alive.
         row_bytes = (len(self._decode_layer_ids) + 1) * hot_bytes + step_bytes
+        # Readers have independent payloads but no second copy of the hash state.
+        row_bytes += len(self._shared_sources) * payload_bytes
         self.decode_capacity = min(
             self._max_decode_requests, max(0, available_bytes - kernel_bytes + hot_bytes) // row_bytes
         )
@@ -170,6 +189,11 @@ class AvsgTransport:
         if None in active or len(active) != len(owners):
             raise ValueError("AVSG decode requires one distinct owner per request")
         layer = self._decode_layers.get(layer_id)
+        # An interrupted forward may have filled only part of a group. No later
+        # step can treat those destinations as hits until every reader is cold.
+        for reader in self._consumers.get(layer_id, ()):
+            if self._pending.pop(reader, None) is not None and layer is not None:
+                layer.owners[:] = [None] * len(layer.owners)
         if layer is None or len(owners) > len(layer.owners):
             old_size = len(layer.owners) if layer is not None else 0
             size = min(self.decode_capacity, max(len(owners), 2 * old_size))
@@ -200,18 +224,48 @@ class AvsgTransport:
         table = row_ids.int().unsqueeze(1) * self.selection_block_table.shape[1] + self.selection_block_table
         return AvsgDecodeBatch(table, layer.status.index_select(0, row_ids), row_ids)
 
+    def publish_selection(self, layer_id: int, owners: tuple[int, ...], selection: AvsgQ1Selection) -> None:
+        """Publish only after the writer has successfully read its own misses."""
+        for reader in self._consumers.get(layer_id, ()):
+            self._pending[reader] = owners, selection
+
+    def get_shared_selection(self, layer_id: int, owners: tuple[int, ...]) -> AvsgQ1Selection | None:
+        # ModelState shares one fresh tuple across layers per forward. Equal
+        # request generations on the next step must never reuse an old plan.
+        pending = self._pending.get(layer_id)
+        return pending[1] if pending is not None and pending[0] is owners else None
+
+    def _reader_hot(self, layer_id: int, writer: _DecodeLayer) -> tuple[torch.Tensor, torch.Tensor]:
+        hot = self._shared_hot.get(layer_id)
+        # Match the writer's allocated rows, including retained high rows when B shrinks.
+        if hot is None or hot[0].shape != writer.kv.shape:
+            expanded = torch.empty_like(writer.kv), torch.empty_like(writer.rope)
+            if hot is not None:
+                for new, old in zip(expanded, hot):
+                    new[: old.shape[0]].copy_(old)
+            hot = self._shared_hot[layer_id] = expanded
+        return hot
+
     def gather_decode(
         self, layer_id: int, batch: AvsgDecodeBatch, q_lens: torch.Tensor, mapping: torch.Tensor, counts: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Read this step's misses into registered staging, then publish the new hot state."""
         if self._closed:
             raise RuntimeError("AVSG transport is closed")
-        layer = self._decode_layers[layer_id]
+        writer_id = self._shared_sources.get(layer_id, layer_id)
+        layer = self._decode_layers[writer_id]
         batch_size, _, topk, _ = mapping.shape
         if topk > AVSG_DECODE_TOPK or topk == 0 or mapping.shape != (batch.rows.numel(), 1, topk, 2):
             raise ValueError("AVSG decode expects Q=1 mapping with at most 2048 entries per request")
         rows_per_read = AVSG_SELECTION_TOKENS // topk
         try:
+            if writer_id == layer_id:
+                hot = layer.kv, layer.rope
+            else:
+                pending = self._pending.get(layer_id)
+                if pending is None or pending[1].batch is not batch:
+                    raise RuntimeError("AVSG shared decode requires the current writer's batch")
+                hot = self._reader_hot(layer_id, layer)
             for start in range(0, batch_size, rows_per_read):
                 stop = min(start + rows_per_read, batch_size)
                 pairs = mapping[start:stop, 0]
@@ -223,13 +277,16 @@ class AvsgTransport:
                 selected = self.gather(layer_id, q_lens[start:stop] - start, compact, lengths)
                 valid = (staged[0] < lengths).reshape(-1).nonzero().flatten()
                 destinations = pairs[..., 1].reshape(-1).index_select(0, valid).long()
-                for target, source in zip((layer.kv, layer.rope), selected):
+                for target, source in zip(hot, selected):
                     target.flatten(0, 1).index_copy_(0, destinations, source.flatten(0, 1).index_select(0, valid))
-            layer.status.index_copy_(0, batch.rows, batch.status)
+            if writer_id == layer_id:
+                layer.status.index_copy_(0, batch.rows, batch.status)
+            else:
+                del self._pending[layer_id]
         except Exception:
             self.close()
             raise
-        return layer.kv, layer.rope
+        return hot
 
     def staging_slots(self, slots: torch.Tensor) -> torch.Tensor:
         """Map remote slot IDs to step-local row numbers, retaining padding holes."""

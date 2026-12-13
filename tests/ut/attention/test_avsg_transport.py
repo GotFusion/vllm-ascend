@@ -5,12 +5,14 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
+from tests.e2e.nightly.single_node.ops.singlecard_ops.avsg_match_reference import cpu_avsg_match
+from vllm_ascend.attention.avsg_decode import AvsgQ1Selection, shared_decode_sources
 from vllm_ascend.attention.avsg_transport import AvsgTransport
 
 
@@ -72,6 +74,10 @@ class MemoryPeer:
 
 @pytest.fixture
 def transport(tmp_path, monkeypatch, request):
+    yield from _transport(tmp_path, monkeypatch, getattr(request, "param", 4))
+
+
+def _transport(tmp_path, monkeypatch, max_tokens, shared=False):
     peer = MemoryPeer()
     # Load the vendored wire-format validator without importing its NPU extension.
     package = ModuleType("avsg_urma")
@@ -88,7 +94,8 @@ def transport(tmp_path, monkeypatch, request):
     monkeypatch.setattr(ops, "write_graph_", lambda *args: peer.transfer("write", *args), raising=False)
     monkeypatch.setattr(ops, "copy_graph_", lambda *args: peer.transfer("read", *args), raising=False)
     manifest = {}
-    for layer in (0, 3):
+    layers = (2, 3, 4) if shared else (0, 3)
+    for layer in layers:
         base = (layer + 1) * 8192
         manifest[str(layer)] = protocol.RemoteCache(
             kv_base=base,
@@ -120,13 +127,14 @@ def transport(tmp_path, monkeypatch, request):
         endpoint_file=str(tmp_path / "rank{rank}.json"),
         rank=2,
         device=torch.device("cpu", 0),
-        layer_ids=[0, 3],
+        layer_ids=layers,
         block_size=128,
         kv_dim=2,
         rope_dim=1,
-        max_tokens=getattr(request, "param", 4),
+        max_tokens=max_tokens,
         dtype=torch.float16,
-        decode_layer_ids=(0, 3),
+        decode_layer_ids=(2,) if shared else layers,
+        shared_sources={3: 2, 4: 2} if shared else None,
         max_decode_requests=8,
     )
     yield adapter, peer
@@ -137,6 +145,127 @@ def paged_cache():
     # Both real cache components are strided views into a paged allocation.
     packed = torch.arange(256 * 3, dtype=torch.float16).reshape(2, 128, 1, 3)
     return packed[..., :2], packed[..., 2:]
+
+
+@pytest.fixture(params=[4096, 8192])
+def shared_transport(tmp_path, monkeypatch, request):
+    monkeypatch.setattr(sys.modules[AvsgTransport.__module__], "AVSG_SELECTION_TOKENS", request.param)
+    yield from _transport(tmp_path, monkeypatch, 8, shared=True)
+
+
+def test_static_shared_layers_follow_the_latest_eligible_local_indexer():
+    buffer = torch.empty(8, 2048, dtype=torch.int32)
+
+    def layer(number, skip=False, dynamic=False, fused=True, table=buffer):
+        return SimpleNamespace(
+            avsg_layer_id=number,
+            topk_indices_buffer=table,
+            skip_topk=skip,
+            use_index_cache=True,
+            has_indexer=not skip or dynamic,
+            supports_fused_decode=not skip and fused,
+        )
+
+    layers = [
+        layer(0, skip=True),
+        layer(1),
+        layer(2),
+        layer(3, skip=True),
+        layer(4, skip=True),
+        layer(5, skip=True, dynamic=True),
+        layer(6, skip=True, table=buffer.clone()),
+        layer(7, fused=False),
+        layer(8, skip=True),
+    ]
+    assert shared_decode_sources(layers[::-1]) == {3: 2, 4: 2}
+
+
+def test_shared_decode_budget_only_adds_readers_payloads(shared_transport, monkeypatch):
+    adapter, _ = shared_transport
+    reserved = adapter.set_decode_budget(1 << 30, 16384)
+    assert adapter.decode_capacity == 8
+    adapter.set_decode_budget(reserved - 1, 16384)
+    assert adapter.decode_capacity == 7
+    slots = adapter.selection_block_table.numel() * adapter.block_size
+    # Two readers, eight rows, each with 2 KV and 1 RoPE fp16 values per slot.
+    monkeypatch.setattr(adapter, "_shared_sources", {})
+    assert reserved - adapter.set_decode_budget(1 << 30, 16384) == 2 * 8 * slots * 3 * torch.float16.itemsize
+
+
+def test_shared_rows_reuse_only_misses_and_keep_layer_payloads_separate(shared_transport):
+    adapter, peer = shared_transport
+    adapter.set_decode_budget(1 << 30, 16384)
+    kv, rope = paged_cache()
+    for layer in (2, 3, 4):
+        adapter.publish_received(layer, kv.flatten(0, 2) + layer, rope.flatten(0, 2) - layer, torch.arange(256))
+
+    def step(owners, tokens, expected_misses):
+        batch = adapter.prepare_decode(2, owners)
+        size = len(owners)
+        indices = torch.full((size, 1, 2048), -1, dtype=torch.int32)
+        indices[:, 0, : len(tokens)] = torch.tensor(tokens)
+        pages = torch.tensor([[0, 1]], dtype=torch.int32).expand(size, -1)
+        ends = torch.arange(size + 1, dtype=torch.int32)
+        slots, _, mapping, counts, batch.status = cpu_avsg_match(
+            indices, batch.status, pages, batch.table, ends, [256] * size, 128
+        )
+        assert counts.flatten().tolist() == expected_misses
+        selection = AvsgQ1Selection(slots, mapping, counts, batch)
+        addresses = set()
+        for layer in (2, 3, 4):
+            if layer != 2:
+                assert adapter.get_shared_selection(layer, owners) is selection
+            # Reader 3 stores its two logical pages in the opposite order.
+            table = pages.flip(1) if layer == 3 else pages
+            pairs = selection.main_kv_mapping(table, 128)
+            selected = adapter.gather_decode(layer, batch, ends[1:], pairs, counts)
+            if layer == 2:
+                adapter.publish_selection(2, owners, selection)
+            assert adapter.get_shared_selection(layer, owners) is None
+            remote = peer.rows[(layer + 1) * 8192]
+            physical = [token ^ 128 if layer == 3 else token for token in tokens]
+            dest = batch.table[:, :1] * 128 + slots[:, 0, : len(tokens)]
+            for hot, source in zip(selected, remote):
+                addresses.add(hot.data_ptr())
+                torch.testing.assert_close(
+                    hot.flatten(0, 2)[dest.long()].float(), source[physical].expand(size, -1, -1)
+                )
+        assert len(addresses) == 6
+
+    step((1,), [7, 128], [2])
+    step((1, 2, 3, 4, 5, 6, 7, 8), [7, 128], [0] + [2] * 7)
+    step((8, 1), [128, 7], [0, 0])
+    step((8, 9), [7, 11], [1, 2])
+
+
+def test_shared_plan_is_step_scoped_and_incomplete_group_restarts_cold(shared_transport):
+    adapter, peer = shared_transport
+    adapter.set_decode_budget(1 << 30, 16384)
+    owners = (9,)
+    batch = adapter.prepare_decode(2, owners)
+    batch.status[0, 0] = 123
+    q = torch.ones(1, dtype=torch.int32)
+    pairs = q.new_tensor([[[[1, 0]]]])
+    counts = q.view(1, 1)
+    plan = AvsgQ1Selection(q.new_zeros((1, 1, 1)), pairs, counts, batch)
+    adapter.gather_decode(2, batch, q, pairs, counts)
+    adapter.publish_selection(2, owners, plan)
+    adapter.gather_decode(3, batch, q, pairs, counts)
+    # Layer 4 never consumed the first step. Equal generations are not a step ID.
+    next_owners = tuple([9])
+    assert adapter.get_shared_selection(4, next_owners) is None
+    retry = adapter.prepare_decode(2, next_owners)
+    assert (retry.status == -1).all()
+    assert adapter.get_shared_selection(4, owners) is None
+    plan.batch = retry
+    adapter.gather_decode(2, retry, q, pairs, counts)
+    adapter.publish_selection(2, next_owners, plan)
+    peer.failure = "read"
+    with pytest.raises(RuntimeError, match="failed transfer"):
+        adapter.gather_decode(4, retry, q, pairs, counts)
+    assert adapter.get_shared_selection(4, next_owners) is None
+    with pytest.raises(RuntimeError, match="closed"):
+        adapter.prepare_decode(2, next_owners)
 
 
 def test_decode_hot_rows_follow_request_lifetime_and_layer(transport):

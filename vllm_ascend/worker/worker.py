@@ -940,6 +940,7 @@ class NPUWorker(WorkerBase):
 
     def _init_avsg_transport(self, endpoint_file: str) -> None:
         # Load the optional backend only in workers that requested remote HBM.
+        from vllm_ascend.attention.avsg_decode import shared_decode_sources
         from vllm_ascend.attention.avsg_transport import AvsgTransport
         from vllm_ascend.attention.sfa_avsg import AscendAvsgSFAImpl
 
@@ -977,6 +978,7 @@ class NPUWorker(WorkerBase):
             device=self.device,
             layer_ids=[layer.avsg_layer_id for layer in layers],
             decode_layer_ids=decode_layers,
+            shared_sources=shared_decode_sources(layers),
             max_decode_requests=self.vllm_config.scheduler_config.max_num_seqs,
             block_size=128,  # AscendSFA's kernel page size, independent of scheduler group padding.
             kv_dim=model.kv_lora_rank,

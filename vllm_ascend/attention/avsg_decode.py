@@ -10,8 +10,29 @@ import torch
 
 if TYPE_CHECKING:
     from vllm_ascend.attention.avsg_transport import AvsgDecodeBatch
+    from vllm_ascend.attention.sfa_avsg import AscendAvsgSFAImpl
 
 _TOKEN_MASK = 0x00FFFFFF
+
+
+def shared_decode_sources(layers: list[AscendAvsgSFAImpl]) -> dict[int, int]:
+    """Bind static IndexCache readers to the last local writer of their Top-K buffer."""
+    writers: dict[int, int] = {}
+    sources = {}
+    for layer in sorted(layers, key=lambda impl: impl.avsg_layer_id):
+        buffer = layer.topk_indices_buffer
+        if buffer is None:
+            continue
+        key = buffer.data_ptr()
+        if not layer.skip_topk:
+            if layer.supports_fused_decode and layer.use_index_cache:
+                writers[key] = layer.avsg_layer_id
+            else:
+                writers.pop(key, None)
+        elif not layer.has_indexer and key in writers:
+            # Dynamic skips (including MTP) retain their own indexer.
+            sources[layer.avsg_layer_id] = writers[key]
+    return sources
 
 
 @dataclass

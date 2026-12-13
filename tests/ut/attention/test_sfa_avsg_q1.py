@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from vllm_ascend.attention.avsg_decode import AvsgQ1Selection
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.sfa_avsg import AscendAvsgSFAImpl
 from vllm_ascend.device.device_op import DeviceOperator
@@ -84,3 +85,58 @@ def test_batch_select_copy_and_attend_use_each_caches_own_pages():
     main.avsg_decode_owners = None
     assert impl._prepare_indexer_metadata(metadata, main) is metadata
     assert impl.avsg_transport.prepare_decode.call_count == 1
+
+
+def test_shared_decode_reuses_slots_and_misses_but_reads_each_layers_own_kv():
+    owners = (8,)
+    query = torch.ones(1, 1, 1)
+    ends = torch.tensor([1], dtype=torch.int32)
+    lengths = torch.tensor([200], dtype=torch.int32)
+    batch = SimpleNamespace(
+        table=torch.tensor([[1]], dtype=torch.int32),
+        status=torch.full((1, 256), -1, dtype=torch.int32),
+    )
+    # Slot 5 is a hit. Only token 129 needs loading into slot 7 on hot page 1.
+    batch.status[0, 10] = 8
+    batch.status[0, 14] = 129
+    selection = AvsgQ1Selection(
+        torch.tensor([[[5, 7]]], dtype=torch.int32),
+        torch.tensor([[[[897, 135], [-1, -1]]]], dtype=torch.int32),
+        torch.ones((1, 1), dtype=torch.int32),
+        batch,
+    )
+    logical = selection.logical_indices()
+    transport = Mock()
+    transport.get_shared_selection.side_effect = lambda layer, step: transport.publish_selection.call_args.args[2]
+    caches = {layer: (query * layer, query * -layer) for layer in (2, 3, 4)}
+    transport.gather_decode.side_effect = lambda layer, *args: caches[layer]
+    with (
+        patch.object(torch.ops._C_ascend, "npu_avsg_match", create=True) as match,
+        patch.object(DeviceOperator, "execute_sparse_flash_attention_process") as sfa,
+    ):
+        sfa.return_value = (query, None, None)
+        for layer, page in ((2, 9), (3, 6), (4, 3)):
+            impl = object.__new__(AscendAvsgSFAImpl)
+            impl.avsg_layer_id = layer
+            impl.skip_topk = layer != 2
+            impl.avsg_transport = transport
+            metadata = SimpleNamespace(
+                avsg_decode_owners=owners,
+                block_size=128,
+                block_table=torch.tensor([[0, page]], dtype=torch.int32),
+                num_actual_tokens=1,
+                offload_dummy=False,
+            )
+            topk = logical if impl.skip_topk else selection
+            impl._execute_sparse_flash_attention_process(query, query, (), topk, metadata, ends, lengths)
+            dst_layer, hot, _, mapping, counts = transport.gather_decode.call_args.args
+            assert dst_layer == layer and hot is batch and counts is selection.counts
+            assert mapping.tolist() == [[[[page * 128 + 1, 135], [-1, -1]]]]
+            assert sfa.call_args.args[3] is caches[layer] and sfa.call_args.args[4] is selection.slots
+            assert sfa.call_args.kwargs["block_table"] is batch.table
+    transport.publish_selection.assert_called_once_with(2, owners, selection)
+    assert transport.publish_selection.call_args.args[1] is owners
+    assert [call.args[0] for call in transport.get_shared_selection.call_args_list] == [3, 4]
+    assert all(call.args[1] is owners for call in transport.get_shared_selection.call_args_list)
+    assert transport.gather_decode.call_count == sfa.call_count == 3
+    match.assert_not_called()
