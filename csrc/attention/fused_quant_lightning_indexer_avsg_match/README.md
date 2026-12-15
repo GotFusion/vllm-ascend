@@ -94,4 +94,18 @@ c++ -std=c++17 -I"$hixl/include" -I"$hixl/src" "$op/tests/test_hixl_kidx.cpp" -o
 /tmp/test_hixl_kidx
 ```
 
+### Isolated Host launch ABI
+
+The [C11 header](deinterleave/host/avsg_hixl_bridge.h) exposes an opaque handle, pointers and fixed-width integers. Only the [Host implementation](deinterleave/host/avsg_hixl_bridge.cpp) needs the HIXL checkout. Its standalone archive is outside the G build. The disabled path must skip loading entirely.
+
+Build from the repository root using the same `op` and `hixl` shell variables as above. Use an absolute path for the checkout. This builds a Host archive without CANN or a device.
+
+```sh
+make -C "$op/deinterleave/host" HIXL_SOURCE_DIR="$hixl"
+```
+
+Link `build/libavsg_hixl_bridge.a` with the C++ runtime and the platform dynamic loader. For an enabled session, pass a null-initialized handle slot and an absolute library path to `AvsgHixlOpen`. The bridge resolves the launch symbol once and checks that the requested file owns it. The caller must independently verify the actual SDK and device binary versions.
+
+After uploading the metadata, pass the same plan's stream, IO device address, Tiling device address and block count to `AvsgHixlSubmit`, in that order. Success means the Host function returned. Check stream completion and both banks before publishing. Drain all work before `AvsgHixlClose`. The [C client](tests/hixl_host/test_addrtrans_client.c) and [prepared-plan test](tests/hixl_host/test_prepared_launch.cpp) use a recording stub with synthetic addresses. Device loading, stream integration and completion checks remain pending.
+
 The indexer sources are pinned in the [source notice](op_kernel/qli_v2/NOTICE). The AVSG implementation is based on [the recipes Match kernel](https://gitcode.com/wangzhenwu/cann-recipes-infer_sjy/blob/d107a3e106866344c05c6ba58948ab1f196c6169/ops/ascendc/src/avsg_match/op_kernel/avsg_match_split_bs_reuse_vec.h). The imported device sources carry the [CANN Open Software License 2.0](LICENSE).

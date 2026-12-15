@@ -14,15 +14,61 @@
 #include "hixl/aiv/hixl_aiv_xlat.h"
 #include "ops/hixl_kernel/aiv/hixl_aiv_launch.h"
 
-namespace vllm_ascend::avsg::kidx {
+namespace vllm_ascend::avsg::kidx
+{
 
+using Tiling = HixlAddrTransTiling;
+using Io = HixlAddrTransIo;
 using Launch = void (*)(void*, uint64_t, uint64_t, uint32_t);
-static_assert(std::is_same_v<decltype(&HixlLaunchAivAddrTrans), Launch>);
+
+static_assert(sizeof(void*) == sizeof(uint64_t));
 static_assert(HIXL_AIV_XLAT_ABI_VERSION == 2U);
-static_assert(sizeof(HixlAddrTransTiling) == 216 && alignof(HixlAddrTransTiling) == 8);
-static_assert(offsetof(HixlAddrTransTiling, rvaStep) == 192 && offsetof(HixlAddrTransTiling, c) == 208);
-static_assert(sizeof(HixlAddrTransIo) == 72 && alignof(HixlAddrTransIo) == 8);
-static_assert(offsetof(HixlAddrTransIo, tiling) == 48 && offsetof(HixlAddrTransIo, local) == 64);
+static_assert(std::is_same_v<decltype(&HixlLaunchAivAddrTrans), Launch>);
+static_assert(HIXL_ADDRTRANS_KVU_MAX == 16 && HIXL_ADDRTRANS_TILE_MAX == 320 && HIXL_AIV_XLAT_MAX_BLOCKS == 32);
+static_assert(HIXL_ADDRTRANS_TILING_OFF == 65536 && HIXL_ADDRTRANS_IO_OFF == 66560);
+static_assert(HIXL_ADDRTRANS_AUX_HEADER_BYTES == 69632);
+static_assert(HIXL_AIV_XLAT_TIMING_STRIDE == 128);
+
+static_assert(std::is_standard_layout_v<Tiling> && std::is_trivially_copyable_v<Tiling>);
+static_assert(sizeof(Tiling) == 216 && alignof(Tiling) == 8);
+static_assert(std::is_standard_layout_v<Io> && std::is_trivially_copyable_v<Io>);
+static_assert(sizeof(Io) == 72 && alignof(Io) == 8);
+
+// A changed field type can fit in the original padding without changing sizeof.
+#define AVSG_CHECK_FIELD(Record, Field, Type, Offset)                                                                  \
+    static_assert(offsetof(Record, Field) == Offset && std::is_same_v<decltype(Record::Field), Type>,                  \
+                  "HIXL v2 layout mismatch: " #Record "." #Field)
+AVSG_CHECK_FIELD(Tiling, lvaBase, uint64_t, 0);
+AVSG_CHECK_FIELD(Tiling, rvaBase, uint64_t[16], 8);
+AVSG_CHECK_FIELD(Tiling, segSize, uint64_t, 136);
+AVSG_CHECK_FIELD(Tiling, numAddr, uint32_t, 144);
+AVSG_CHECK_FIELD(Tiling, numAddrPad, uint32_t, 148);
+AVSG_CHECK_FIELD(Tiling, v, uint32_t, 152);
+AVSG_CHECK_FIELD(Tiling, n, uint32_t, 156);
+AVSG_CHECK_FIELD(Tiling, numTile, uint32_t, 160);
+AVSG_CHECK_FIELD(Tiling, blockNum, uint32_t, 164);
+AVSG_CHECK_FIELD(Tiling, maxPkt, uint32_t, 168);
+AVSG_CHECK_FIELD(Tiling, forcePath, uint32_t, 172);
+AVSG_CHECK_FIELD(Tiling, impl, uint32_t, 176);
+AVSG_CHECK_FIELD(Tiling, prof, uint32_t, 180);
+AVSG_CHECK_FIELD(Tiling, tile, uint32_t, 184);
+AVSG_CHECK_FIELD(Tiling, rvaUniform, uint32_t, 188);
+AVSG_CHECK_FIELD(Tiling, rvaStep, uint64_t, 192);
+AVSG_CHECK_FIELD(Tiling, inputMode, uint32_t, 200);
+AVSG_CHECK_FIELD(Tiling, kvcSize, uint32_t, 204);
+AVSG_CHECK_FIELD(Tiling, c, uint32_t, 208);
+AVSG_CHECK_FIELD(Io, lva, uint64_t, 0);
+AVSG_CHECK_FIELD(Io, len, uint64_t, 8);
+AVSG_CHECK_FIELD(Io, rva, uint64_t, 16);
+AVSG_CHECK_FIELD(Io, dev, uint64_t, 24);
+AVSG_CHECK_FIELD(Io, pktLen, uint64_t, 32);
+AVSG_CHECK_FIELD(Io, cnt, uint64_t, 40);
+AVSG_CHECK_FIELD(Io, tiling, uint64_t, 48);
+AVSG_CHECK_FIELD(Io, prof, uint64_t, 56);
+AVSG_CHECK_FIELD(Io, local, uint64_t, 64);
+#undef AVSG_CHECK_FIELD
+
+constexpr uint64_t kTableAlignment = 32;  // Four int64_t lanes per DMA unit.
 
 struct DeviceSpan {
     uint64_t address;
@@ -60,7 +106,6 @@ struct Plan {
 
 namespace detail {
 constexpr uint64_t kMaxStripeBytes = 1ULL << 31;
-constexpr uint64_t kTableAlignment = 32;  // Four int64_t lanes per DMA unit.
 
 inline void CheckBuffers(const Buffers& buffers, uint32_t padded)
 {
