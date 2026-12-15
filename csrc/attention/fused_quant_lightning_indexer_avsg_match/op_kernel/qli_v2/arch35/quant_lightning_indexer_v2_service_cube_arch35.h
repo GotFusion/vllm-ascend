@@ -21,6 +21,7 @@
 #include "lib/matmul_intf.h"
 #include "lib/matrix/matmul/tiling.h"
 #include "quant_lightning_indexer_v2_common_arch35.h"
+#include "../../avsg_decode_inputs.h"
 
 namespace QLIV2Kernel {
 using namespace QLIV2Common;
@@ -47,7 +48,7 @@ public:
                                                const GlobalTensor<Q_T>& queryGm,
                                                const GlobalTensor<bfloat16_t>& keyScaleGmBf16 = {},
                                                const GlobalTensor<bfloat16_t>& queryScaleGmBf16 = {});
-    __aicore__ inline void InitParams(const ConstInfo& constInfo);
+    __aicore__ inline void InitParams(const ConstInfo& constInfo, bool allQ1);
     __aicore__ inline void AllocEventID();
     __aicore__ inline void FreeEventID();
     __aicore__ inline void ComputeMm1(const QLIV2Common::RunInfo& qliV2CubeRunInfo);
@@ -183,12 +184,16 @@ private:
     static constexpr bool IS_HIFLOAT4 = QLIV2T::isHiFloat4;
     static constexpr uint32_t Q4_QUERY_ROWS = 4;
     static constexpr uint64_t MXFP4_Q4_PREFETCH_TOKENS = 256;
+    static constexpr uint32_t PAGE_ROWS = 128;
+    static constexpr uint32_t WINDOW_PAGES = 4;
+    bool useFourPageRun_ = false;
 };
 
 template <typename QLIV2T>
-__aicore__ inline void QLIV2Matmul<QLIV2T>::InitParams(const ConstInfo& constInfo)
+__aicore__ inline void QLIV2Matmul<QLIV2T>::InitParams(const ConstInfo& constInfo, bool allQ1)
 {
     qliV2CubeConstInfo = constInfo;
+    useFourPageRun_ = IS_MXFP4 && allQ1 && constInfo.kCacheBlockSize == PAGE_ROWS;
     if constexpr (IS_HIFLOAT4) {
         s2BasicBlock_ = 128;
     } else {
@@ -596,7 +601,15 @@ __aicore__ inline void QLIV2Matmul<QLIV2T>::LoadKeyAndScaleForPA(uint64_t s2L1Re
             if (blkOff + runToks > blockSize) {
                 runToks = blockSize - blkOff;
             }
-            if (keyCompact && blkOff + runToks == blockSize) {
+            // A gap leaves a shorter remainder for the generic loop. Both paths share the same K/scale DMA.
+            if (IS_MXFP4 && useFourPageRun_ && keyCompact && scaleCompact && blkOff == 0 &&
+                s2L1RealSize - s2L1Offset == WINDOW_PAGES * PAGE_ROWS &&
+                blkId + WINDOW_PAGES <= qliV2CubeConstInfo.maxBlockNumPerBatch) {
+                const uint32_t pages = avsg_v2::ContiguousPagesOfFour(blkTableGm_, rowBase + blkId, phys0, cachedPhys);
+                runToks = pages * PAGE_ROWS;
+                hasCached = pages < WINDOW_PAGES;
+                cachedBlkId = blkId + pages;
+            } else if (keyCompact && blkOff + runToks == blockSize) {
                 uint64_t nextBlk = blkId + 1;
                 uint32_t expectedPhys = phys0 + 1;
                 while (s2L1Offset + runToks < s2L1RealSize) {

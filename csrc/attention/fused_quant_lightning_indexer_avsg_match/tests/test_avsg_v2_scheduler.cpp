@@ -882,6 +882,37 @@ void CheckExtendedCases(RunCounts& count)
     Verify(mixed, MakeConfig(mixed, 64, 1, 2048, 2, Q4Mode::ParallelRows), count);
 }
 
+void CheckFourPageRuns()
+{
+    struct Table {
+        std::vector<int32_t> pages;
+        uint32_t reads = 0;
+        int32_t GetValue(uint64_t index)
+        {
+            CHECK(index == 2 + reads);
+            ++reads;
+            return pages.at(index);
+        }
+    };
+    // Include every combination of gaps, with a nonzero table offset and a nonidentity page ID.
+    for (uint32_t gaps = 0; gaps < 8; ++gaps) {
+        Table table{{-1, 21, 22, 23, 24}};
+        uint32_t expected = 4;
+        for (uint32_t i = 1; i < 4; ++i) {
+            if (gaps & (1U << (i - 1))) {
+                table.pages[1 + i] -= 10;
+                expected = std::min(expected, i);
+            }
+        }
+        uint32_t next = 0;
+        CHECK(ContiguousPagesOfFour(table, 1, 21, next) == expected);
+        CHECK(table.reads == std::min(expected, 3U));
+        if (expected < 4) {
+            CHECK(next == static_cast<uint32_t>(table.pages[1 + expected]));
+        }
+    }
+}
+
 void CheckDecodeCacheHints()
 {
     struct Tiling {
@@ -906,6 +937,12 @@ void CheckDecodeCacheHints()
             const auto policy = plainFp8 ? InspectDecodeInputs<true>(lengths, tile)
                                          : InspectDecodeInputs<false>(lengths, tile);
             CHECK(policy.valid == valid);
+            bool allQ1 = valid;
+            for (uint32_t b = 0; b < tile.bSize && allQ1; ++b) {
+                const int32_t used = padding ? shape.UsedQ(b) : shape.Prefix(b + 1) - shape.Prefix(b);
+                allQ1 = used == 1;
+            }
+            CHECK(policy.allQ1 == allQ1);
 #if defined(AVSG_TEST_CACHE_HINT)
             (void)expectedPlainFp8;
             (void)expectedMx;
@@ -927,6 +964,14 @@ void CheckDecodeCacheHints()
             check(Uniform(batch, q, 65536), {batch, q, batch * q}, measured);
         }
     }
+    Shape mixed;
+    mixed.Add(0, 0, 65536);
+    mixed.Add(2, 2, 65536);
+    check(mixed, {2, 2, 2}, false); // Total query rows equal B, but neither request has Q=1.
+    Shape padded;
+    padded.Add(2, 1, 65536);
+    padded.Add(3, 1, 65536);
+    check(padded, {2, 3, 5}, false, true, true);
     Tiling tile{16, 1, 16};
     auto shape = Uniform(16, 1, 65535);
     check(shape, tile, false);
@@ -1125,6 +1170,7 @@ int main()
         CheckSingleRowMatchLanes();
         CheckHead64Handoff();
         CheckQuantizedStripePolicy(count);
+        CheckFourPageRuns();
         CheckDecodeCacheHints();
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "

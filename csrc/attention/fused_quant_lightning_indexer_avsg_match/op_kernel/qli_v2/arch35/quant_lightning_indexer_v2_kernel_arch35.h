@@ -68,7 +68,7 @@ public:
                                 __gm__ uint8_t* sparseIndices, __gm__ uint8_t* workspace,
                                 const QLIV2TilingData* __restrict tiling, TPipe* tPipe,
                                 const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained,
-                                bool disableKeyL2);
+                                const avsg_v2::DecodeInputs& inputs);
     __aicore__ inline void Process();
 
     // =================================类型定义区=================================
@@ -320,7 +320,7 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
     __gm__ uint8_t* keyScale, __gm__ uint8_t* cuSeqlensQ, __gm__ uint8_t* sequsedQ, __gm__ uint8_t* qliV2SequsedK,
     __gm__ uint8_t* qliV2CmpResidualK, __gm__ uint8_t* blockTable, __gm__ uint8_t* sparseIndices,
     __gm__ uint8_t* workspace, const QLIV2TilingData* __restrict tiling, TPipe* tPipe,
-    const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained, bool disableKeyL2)
+    const avsg_v2::CorePlan& schedule, avsg_fusion::LocalTopkRow* retained, const avsg_v2::DecodeInputs& inputs)
 {
     if ASCEND_IS_AIV {
         qliV2BlockIndex = GetBlockIdx(); // vec:0-47
@@ -369,13 +369,13 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
         qliV2VectorService.SetHandoff(retained, stride);
         qliV2VectorService.InitParams(qliV2KernelConstInfo, qliV2LoadInfo, tiling);
     } else {
-        matmulService.InitParams(qliV2KernelConstInfo);
+        matmulService.InitParams(qliV2KernelConstInfo, inputs.allQ1);
         queryGm.SetGlobalBuffer((__gm__ Q_T*)query);
         if constexpr (PAGE_ATTENTION) {
             blockTableGm.SetGlobalBuffer((__gm__ int32_t*)blockTable);
         }
         keyGm.SetGlobalBuffer((__gm__ K_T*)key);
-        if (disableKeyL2) {
+        if (inputs.disableKeyL2) {
             keyGm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
         }
         if constexpr (IS_MX || IS_HIFLOAT4) {

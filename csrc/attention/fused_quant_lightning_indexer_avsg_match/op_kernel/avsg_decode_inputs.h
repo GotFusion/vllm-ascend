@@ -26,7 +26,25 @@ constexpr bool kDisableKeyScaleL2 = kCacheHintOverride >= 0 && (kCacheHintOverri
 struct DecodeInputs {
     bool valid;
     bool disableKeyL2;
+    bool allQ1;
 };
+
+// For a full four-page window, stop at the first gap and keep its page ID for the next run.
+template <class Table>
+AVSG_DECODE_INLINE uint32_t ContiguousPagesOfFour(Table& table, uint64_t first, uint32_t phys,
+                                                 uint32_t& nextPhys)
+{
+    nextPhys = static_cast<uint32_t>(table.GetValue(first + 1));
+    if (nextPhys != phys + 1) {
+        return 1;
+    }
+    nextPhys = static_cast<uint32_t>(table.GetValue(first + 2));
+    if (nextPhys != phys + 2) {
+        return 2;
+    }
+    nextPhys = static_cast<uint32_t>(table.GetValue(first + 3));
+    return nextPhys == phys + 3 ? 4 : 3;
+}
 
 // All MIX participants validate the same lengths before their first handshake.
 // Reuse each actual K read to select the FP8 Cube policy and guard MX single-pass key L2 bypass.
@@ -55,6 +73,7 @@ AVSG_DECODE_INLINE DecodeInputs InspectDecodeInputs(const Lengths& lengths, cons
     if constexpr (!PlainFp8 && kCacheHintOverride < 0) {
         disableKeyL2 = true;
     }
+    bool allQ1 = true;
     int32_t first = 0;
     for (uint32_t b = 0; b < shape.bSize; ++b) {
         const int32_t end = lengths.Prefix(b + 1);
@@ -77,9 +96,10 @@ AVSG_DECODE_INLINE DecodeInputs InspectDecodeInputs(const Lengths& lengths, cons
                 shape.sparseCount > singlePassTopkBound ? singlePassRowsLargeTopk : singlePassRowsSmallTopk;
             disableKeyL2 = disableKeyL2 && used <= singlePassRows;
         }
+        allQ1 = allQ1 && used == 1;
         first = end;
     }
-    return uint32_t(first) == shape.tSize ? DecodeInputs{true, disableKeyL2} : DecodeInputs{};
+    return uint32_t(first) == shape.tSize ? DecodeInputs{true, disableKeyL2, allQ1} : DecodeInputs{};
 }
 
 } // namespace avsg_v2

@@ -124,8 +124,7 @@ __aicore__ inline void RunQuantized(
     {
         LiKernel indexer;
         indexer.Init(query, key, weights, queryScale, keyScale, queryBoundaries, usedQueryRows, keyLengths,
-                     keyResidual, fullBlockTable, sparseIndices, liWorkspace, &shape, &pipe, plan, retained,
-                     inputs.disableKeyL2);
+                     keyResidual, fullBlockTable, sparseIndices, liWorkspace, &shape, &pipe, plan, retained, inputs);
         indexer.Process();
     }
 
