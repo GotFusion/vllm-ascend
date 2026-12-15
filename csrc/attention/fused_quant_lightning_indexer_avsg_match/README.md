@@ -66,13 +66,17 @@ g++ -std=c++17 -O2 "$op/tests/test_avsg_v2_scheduler.cpp" -o /tmp/test_avsg_v2_s
 
 The CPU deinterleaving contract test replays Q=1 with different index and main KV page tables. It reads the selected token from the candidate status, routes the main KV row to one of four simulated peers and checks both banks before publishing hot slots. The [fixture](../../../tests/ut/ops/avsg_deinterleave_v1.json) uses synthetic addresses. This test adds no runtime configuration or transport to the operator.
 
-Run the replay from the repository root. The standalone ABI check also needs the HIXL source headers from `hixl_0327_d2d_fabric` at `f56f519`. Set the local shell variable `hixl` to that checkout. Neither test launches device work.
+Run the replay from the repository root. The standalone host tests need the HIXL source headers from `hixl_0327_d2d_fabric` at `93dec1d`. Set the local shell variable `hixl` to that checkout. These tests run without a device.
+
+[PrepareLaunch](avsg_hixl_kidx.h) builds the two v2 metadata records for a single bank and a nonempty batch. It accepts an explicit stream and four disjoint 32-byte-aligned device spans (auxiliary storage, indices, zero lengths and local addresses). It checks sizes without reading device memory. Target addresses already include the layer offset. The default uses the lookup table. Opting into uniform addressing still requires a checked nonnegative step that reproduces every base in order. LVA input is rejected. The helper is isolated from Torch and the existing G path. Upload, launch and device completion are separate integration steps.
 
 ```sh
 python3 -m pytest --noconftest -q tests/ut/ops/test_avsg_deinterleave_contract.py
 op=csrc/attention/fused_quant_lightning_indexer_avsg_match
 c++ -std=c++17 -I"$hixl/include" -I"$hixl/src" "$op/tests/test_hixl_addrtrans_abi.cpp" -o /tmp/test_hixl_abi
 /tmp/test_hixl_abi
+c++ -std=c++17 -I"$hixl/include" -I"$hixl/src" "$op/tests/test_hixl_kidx.cpp" -o /tmp/test_hixl_kidx
+/tmp/test_hixl_kidx
 ```
 
 The indexer sources are pinned in the [source notice](op_kernel/qli_v2/NOTICE). The AVSG implementation is based on [the recipes Match kernel](https://gitcode.com/wangzhenwu/cann-recipes-infer_sjy/blob/d107a3e106866344c05c6ba58948ab1f196c6169/ops/ascendc/src/avsg_match/op_kernel/avsg_match_split_bs_reuse_vec.h). The imported device sources carry the [CANN Open Software License 2.0](LICENSE).
