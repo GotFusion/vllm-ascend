@@ -108,4 +108,21 @@ Link `build/libavsg_hixl_bridge.a` with the C++ runtime and the platform dynamic
 
 After uploading the metadata, pass the same plan's stream, IO device address, Tiling device address and block count to `AvsgHixlSubmit`, in that order. Success means the Host function returned. Check stream completion and both banks before publishing. Drain all work before `AvsgHixlClose`. The [C client](tests/hixl_host/test_addrtrans_client.c) and [prepared-plan test](tests/hixl_host/test_prepared_launch.cpp) use a recording stub with synthetic addresses. Device loading, stream integration and completion checks remain pending.
 
+### Resident translation buffers
+
+Build the optional [metadata helper](deinterleave/host/avsg_kidx_metadata.h) separately from the G operator. Give [ResidentPool](../../../vllm_ascend/attention/avsg_deinterleave_buffers.py) the absolute path to `build/libavsg_kidx_metadata.so`. This library builds Host images without loading the HIXL runtime.
+
+```sh
+make -C "$op/deinterleave/host" HIXL_SOURCE_DIR="$hixl" metadata
+python3 -m pytest --noconftest -q tests/ut/ops/test_avsg_deinterleave_buffers.py
+```
+
+Use one scheduler owner per device, context and registration snapshot. Reserve each layer, shape, quantization mode, stream and lane before capture. Each slot shares the bridge's kidx and one zero length array between KV and RoPE. Each bank keeps its own aux image, four table views and local array. Treat the metadata, lengths and storage bindings as immutable. Never retain borrowed views past release.
+
+1. Call `acquire` with the current context and ready step, then `run_bridge` once. This clears the per-step state, local addresses and packet counts. The bridge overwrites the full padded kidx and dst.
+2. Pass each bank's `launch` tuple to the stream-aware caller. Deliver `complete(ticket, bank)` only after that bank's final consumer finishes. Call `release` after both acknowledgements and after reading the batch result.
+3. On partial submission, timeout or later failure call `quarantine`. Bridge exceptions already quarantine the slot. Call `drained` only after observing the failure and independently confirming that all accesses have ended. Keep the pool alive until `close()` returns true.
+
+The CPU tests inject these notifications. Device events, visibility, READ and status publication require separate integration. Reclamation alone never authorizes publication.
+
 The indexer sources are pinned in the [source notice](op_kernel/qli_v2/NOTICE). The AVSG implementation is based on [the recipes Match kernel](https://gitcode.com/wangzhenwu/cann-recipes-infer_sjy/blob/d107a3e106866344c05c6ba58948ab1f196c6169/ops/ascendc/src/avsg_match/op_kernel/avsg_match_split_bs_reuse_vec.h). The imported device sources carry the [CANN Open Software License 2.0](LICENSE).

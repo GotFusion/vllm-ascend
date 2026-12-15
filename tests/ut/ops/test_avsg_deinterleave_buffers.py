@@ -1,0 +1,338 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU lifetime checks without HIXL headers. The cross-repo replay uses the real metadata builder."""
+
+import importlib.util
+import sys
+import weakref
+from dataclasses import replace
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from tests.ut.ops import test_avsg_kidx_bridge as harness
+from tests.ut.ops.test_avsg_bridge_recovery import OWNERS, read_manifest
+
+CONTEXT = 0x1234
+STREAM = 0x100004000
+HEADER = 69632
+
+
+def load_buffers():
+    directory = harness.ROOT / "vllm_ascend/attention"
+    spec = importlib.util.spec_from_file_location(
+        "avsg_buffers_ut", directory / "avsg_deinterleave_buffers.py", submodule_search_locations=[str(directory)]
+    )
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {spec.name: module}):
+        spec.loader.exec_module(module)
+        return module, sys.modules[f"{spec.name}.avsg_deinterleave"]
+
+
+@pytest.fixture(scope="module")
+def api():
+    return load_buffers()
+
+
+@pytest.fixture(scope="module")
+def launch(tmp_path_factory):
+    return harness.compile_bridge(tmp_path_factory.mktemp("resident"))
+
+
+@pytest.fixture
+def key(api):
+    return api[0].Bucket(1, 2, 4096, 1, STREAM, tile=320)
+
+
+def step(api, pool, key, seq):
+    tag = api[1].StepTag(pool.binding, key.layer, seq, OWNERS)
+    return api[1].BridgeStep(tag, tag, torch.tensor([2, 0], dtype=torch.int32))
+
+
+def acquire(api, pool, key, seq):
+    return pool.acquire(key, step(api, pool, key, seq), context=CONTEXT)
+
+
+def finish(pool, ticket):
+    pool.complete(ticket, "kv")
+    pool.complete(ticket, "rope")
+    pool.release(ticket)
+
+
+@pytest.fixture
+def pool(api, launch, monkeypatch):
+    buffers = api[0]
+
+    class FakeMetadata:
+        def __init__(self, path):
+            self.calls = 0
+
+        def build(self, layout, layer, name, stream, bridge, lengths):
+            self.calls += 1
+            aux = torch.zeros(HEADER + 32 * bridge.padded, dtype=torch.uint8)
+            views = aux[HEADER:].view(torch.int64).view(4, bridge.padded)
+            return buffers.BankBuffers(aux, torch.zeros_like(lengths), *views, (stream, 0, 0, 0))
+
+    monkeypatch.setattr(buffers, "KidxMetadata", FakeMetadata)
+    return buffers.ResidentPool(read_manifest(), device="cpu", context=CONTEXT, launch=launch, metadata_library=None)
+
+
+def test_disabled_or_empty(api, key):
+    with patch.object(api[0], "KidxMetadata") as loader, patch.object(torch, "empty") as allocate:
+        for manifest, batch in (({}, 2), (read_manifest(), 0)):
+            pool = api[0].ResidentPool(manifest, device="cpu", context=CONTEXT, launch=None, metadata_library=None)
+            assert not pool.reserve(replace(key, batch=batch))
+            assert pool.close()
+        loader.assert_not_called()
+        allocate.assert_not_called()
+
+
+@pytest.mark.parametrize("first", ["kv", "rope"])
+def test_final_consumer_before_reuse(api, pool, key, first):
+    assert pool.reserve(key)
+    ticket = acquire(api, pool, key, 1)
+    with pytest.raises(ValueError):
+        pool.complete(ticket, first)
+    slot = pool.run_bridge(ticket, mapped=False, **harness.make_inputs())
+    layout = slot.layout()
+    assert slot.bridge.padded == 4160
+    assert slot.bridge.out.src_kidx[0] == 641 and slot.bridge.out.src_kidx[harness.K] == 0
+    for bank in (slot.kv, slot.rope):
+        bank.cnt.fill_(1)
+        bank.local.fill_(42)
+    for value in slot.state:
+        value.fill_(1)
+    pool.complete(ticket, first)
+    assert pool.reserve(key)
+    with pytest.raises(RuntimeError, match="in flight"):
+        acquire(api, pool, key, 2)
+    with pytest.raises(RuntimeError, match="already started"):
+        pool.run_bridge(ticket, mapped=False, **harness.make_inputs())
+    with pytest.raises(ValueError):
+        pool.complete(ticket, first)
+    with pytest.raises(RuntimeError, match="safe"):
+        pool.release(ticket)
+    assert slot.kv.cnt.all() and slot.rope.local.eq(42).all()
+    pool.complete(ticket, "rope" if first == "kv" else "kv")
+    with pytest.raises(RuntimeError):
+        acquire(api, pool, key, 2)  # Both done, batch result still in use.
+    pool.release(ticket)
+    fresh = acquire(api, pool, key, 2)
+    for stale in (ticket, replace(fresh)):
+        with pytest.raises(ValueError, match="stale"):
+            pool.complete(stale, first)
+    inputs = harness.make_inputs()
+    inputs["counts"].zero_()
+    with patch.object(torch, "empty", side_effect=AssertionError("reallocated during reuse")):
+        assert pool.run_bridge(fresh, mapped=False, **inputs) is slot
+    assert pool._metadata.calls == 2 and slot.layout() == layout
+    assert slot.bridge.out.error == 0
+    assert slot.bridge.out.src_kidx.eq(-1).all() and slot.bridge.out.dst.eq(-1).all()
+    assert [int(x[0]) for x in slot.state] == [0, 0, -1, 0]
+    for bank in (slot.kv, slot.rope):
+        assert not bank.cnt.any() and not bank.local.any()
+    finish(pool, fresh)
+    assert pool.close()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(stream=STREAM + 1),
+        dict(lane=1),
+        dict(quant_mode=3),
+        dict(quant_mode=5),
+        dict(capacity=8192),
+        dict(layer=0),
+        dict(tile=256),
+    ],
+)
+def test_separate_storage_and_layer_sequence(api, pool, key, change):
+    other = replace(key, **change)
+    pool.reserve(key)
+    pool.reserve(other)
+    first = acquire(api, pool, key, 1)
+    a = pool.run_bridge(first, mapped=False, **harness.make_inputs())
+    a.kv.cnt.fill_(17)
+    if other.layer == key.layer:
+        with pytest.raises(ValueError, match="sequence"):
+            acquire(api, pool, other, 1)
+    second = acquire(api, pool, other, 1 if other.layer != key.layer else 2)
+    b = pool.run_bridge(second, mapped=False, **harness.make_inputs(capacity=other.capacity))
+    assert {t.data_ptr() for t in a.allocations()}.isdisjoint(t.data_ptr() for t in b.allocations())
+    assert a.kv.cnt.eq(17).all()
+    finish(pool, second)
+    with pytest.raises(RuntimeError):
+        acquire(api, pool, key, 3)
+    finish(pool, first)
+    assert pool.close()
+
+
+@pytest.mark.parametrize("reason", ["no-submit", "partial", "timeout", "exception"])
+def test_quarantine_preserves_first_failure(api, pool, key, reason):
+    pool.reserve(key)
+    ticket = acquire(api, pool, key, 1)
+    if reason == "exception":
+        with pytest.raises(ValueError, match="counts"):
+            pool.run_bridge(ticket, mapped=False, **{**harness.make_inputs(), "counts": torch.zeros(1)})
+    else:
+        if reason != "no-submit":
+            buf = pool.run_bridge(ticket, mapped=False, **harness.make_inputs())
+            buf.state.error.fill_(8)
+            buf.state.first_i.fill_(77)
+            if reason == "partial":
+                pool.complete(ticket, "kv")
+        pool.quarantine(ticket)
+    with pytest.raises(ValueError):
+        pool.complete(ticket, "rope")
+    with pytest.raises(RuntimeError):
+        pool.release(ticket)
+    with pytest.raises(RuntimeError):
+        acquire(api, pool, key, 2)
+    if reason in ("timeout", "partial"):
+        assert buf.state.error == 8 and buf.state.first_i == 77 and buf.state.publish == 0
+    pool.drained(ticket)
+    with pytest.raises(ValueError, match="sequence"):
+        acquire(api, pool, key, 1)
+    new = acquire(api, pool, key, 2)
+    with pytest.raises(ValueError, match="stale"):
+        pool.drained(ticket)
+    with pytest.raises(RuntimeError):
+        pool.drained(new)
+    result = pool.run_bridge(new, mapped=False, **harness.make_inputs())
+    assert result.state.error == 0 and result.state.first_i == -1
+    finish(pool, new)
+    assert pool.close()
+
+
+def test_retirement(api, pool, key):
+    pool.reserve(key)
+    other = replace(key, lane=1)
+    pool.reserve(other)
+    first = acquire(api, pool, key, 1)
+    pool.run_bridge(first, mapped=False, **harness.make_inputs())
+    second = acquire(api, pool, other, 2)
+    assert not pool.close()
+    with pytest.raises(RuntimeError, match="retiring"):
+        pool.run_bridge(second, mapped=False, **harness.make_inputs())
+    pool.quarantine(second)
+    finish(pool, first)
+    assert not pool.close()
+    pool.drained(second)
+    assert pool.close() and pool.close()
+    with pytest.raises(RuntimeError, match="retiring"):
+        pool.reserve(key)
+    with pytest.raises(RuntimeError, match="retiring"):
+        acquire(api, pool, key, 3)
+    with pytest.raises(ValueError, match="stale"):
+        pool.release(first)
+
+
+def test_binding_and_context(api, pool, key):
+    pool.reserve(key)
+    current = step(api, pool, key, 1)
+    with pytest.raises(ValueError, match="context"):
+        pool.acquire(key, current, context=CONTEXT + 1)
+    pool_layout = read_manifest()["deinterleave"]
+    pool_layout["generation"] += 1
+    stale = replace(current.current, pool=api[0].PoolBinding.bind(pool_layout))
+    for tag in (stale, replace(current.current, layer=0), replace(current.current, owners=OWNERS[:1])):
+        with pytest.raises(ValueError, match="stale"):
+            pool.acquire(key, current._replace(current=tag, ready=tag), context=CONTEXT)
+    with pytest.raises(ValueError, match="stale"):
+        pool.acquire(key, current._replace(ready=None), context=CONTEXT)
+    ticket = acquire(api, pool, key, 1)
+    pool.quarantine(ticket)
+    pool.drained(ticket)
+    assert pool.close()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(stream=0),
+        dict(stream=2**64),
+        dict(layer=True),
+        dict(quant_mode=2),
+        dict(batch=2.0),
+        dict(tile=False),
+        dict(lane=-1),
+    ],
+)
+def test_invalid_key(key, change):
+    with pytest.raises(ValueError):
+        replace(key, **change)
+
+
+@pytest.mark.parametrize("other_lane", [False, True])
+def test_no_input_alias_before_reset(api, pool, key, other_lane):
+    pool.reserve(key)
+    first = acquire(api, pool, key, 1)
+    buffers = pool.run_bridge(first, mapped=False, **harness.make_inputs())
+    buffers.kv.cnt.fill_(1)
+    if other_lane:
+        target = replace(key, lane=1)
+        pool.reserve(target)
+    else:
+        finish(pool, first)
+        target = key
+    second = acquire(api, pool, target, 2)
+    args = harness.make_inputs()
+    args["counts"] = buffers.kv.cnt.view(torch.int32)[:2].view(2, 1)
+    with pytest.raises(ValueError, match="aliases"):
+        pool.run_bridge(second, mapped=False, **args)
+    assert buffers.kv.cnt.eq(1).all()
+    pool.drained(second)
+    if other_lane:
+        finish(pool, first)
+    assert pool.close()
+
+
+def test_changed_address_retires_pool(api, pool, key):
+    pool.reserve(key)
+    first = acquire(api, pool, key, 1)
+    buffers = pool.run_bridge(first, mapped=False, **harness.make_inputs())
+    finish(pool, first)
+    buffers.bridge.out.src_kidx.set_(torch.empty_like(buffers.bridge.out.src_kidx))
+    second = acquire(api, pool, key, 2)
+    with pytest.raises(RuntimeError, match="storage changed"):
+        pool.run_bridge(second, mapped=False, **harness.make_inputs())
+    pool.drained(second)
+    with pytest.raises(RuntimeError, match="retiring"):
+        pool.reserve(key)
+    assert pool.close()
+
+
+@pytest.mark.parametrize("cross_slot", [False, True])
+def test_reject_aliased_banks_before_install(api, pool, key, cross_slot):
+    pool.reserve(key)
+    first = acquire(api, pool, key, 1)
+    live = pool.run_bridge(first, mapped=False, **harness.make_inputs())
+    target = replace(key, lane=1)
+    build = pool._metadata.build
+    same_local = live.kv.local if cross_slot else torch.zeros_like(live.kv.local)
+
+    def alias(*args):
+        return build(*args)._replace(local=same_local)
+
+    with patch.object(pool._metadata, "build", side_effect=alias), pytest.raises(ValueError, match="overlapping"):
+        pool.reserve(target)
+    with pytest.raises(RuntimeError, match="not reserved"):
+        acquire(api, pool, target, 2)
+    assert pool.reserve(target)
+    finish(pool, first)
+    assert pool.close()
+
+
+def test_shutdown_releases_allocations_only_after_drain(api, pool, key):
+    pool.reserve(key)
+    ticket = acquire(api, pool, key, 1)
+    buffers = pool.run_bridge(ticket, mapped=False, **harness.make_inputs())
+    refs = [weakref.ref(t) for t in buffers.allocations()]
+    del buffers
+    pool.quarantine(ticket)
+    assert not pool.close()
+    assert all(ref() is not None for ref in refs)
+    pool.drained(ticket)
+    assert pool.close()
+    assert all(ref() is None for ref in refs)
