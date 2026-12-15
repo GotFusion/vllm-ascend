@@ -66,12 +66,20 @@ g++ -std=c++17 -O2 "$op/tests/test_avsg_v2_scheduler.cpp" -o /tmp/test_avsg_v2_s
 
 The CPU deinterleaving contract test replays Q=1 with different index and main KV page tables. It reads the selected token from the candidate status, routes the main KV row to one of four simulated peers and checks both banks before publishing hot slots. The [fixture](../../../tests/ut/ops/avsg_deinterleave_v1.json) uses synthetic addresses. This test adds no runtime configuration or transport to the operator.
 
+The [private Q1 bridge](../../../vllm_ascend/attention/avsg_deinterleave.py) is separate from the G build and schema. A missing `deinterleave` field leaves the bridge disabled with no allocation. A supplied field must pass the [v1 layout checks](../../../vllm_ascend/attention/avsg_deinterleave_layout.py). A zero batch skips the entire chain. The caller owns registration and must clear the previous publication state.
+
+- Use `from_indexer` for raw G output. It uses the miss destination and the first candidate status word to find the main KV row. Pass the reordered owner's hot table and a main table covering the valid history.
+- Use `from_main` for a validated service `main_kv_mapping` result. It takes no candidate or main page table.
+- Both write the same preallocated `src_kidx:int64[D]`, `dst:int32[D]`, `error:int32[1]` and `first_i:int64[1]`. Position `i=t*2048+j` stays fixed. Unused positions and all positions on failure are -1. Check the error before consuming either bank. A successful bridge step alone cannot authorize publication. Reuse a bucket only after both consumers finish.
+
+The [standalone AIV source](deinterleave/avsg_kidx_bridge.asc) uses one core for the batch. The CPU test compiles this source with scalar stubs and injects a test launcher. Meta validates the tensor contract without launching. The device build, stream-aware binding and cache visibility checks are pending.
+
 Run the replay from the repository root. The standalone host tests need the HIXL source headers from `hixl_0327_d2d_fabric` at `93dec1d`. Set the local shell variable `hixl` to that checkout. These tests run without a device.
 
 [PrepareLaunch](avsg_hixl_kidx.h) builds the two v2 metadata records for a single bank and a nonempty batch. It accepts an explicit stream and four disjoint 32-byte-aligned device spans (auxiliary storage, indices, zero lengths and local addresses). It checks sizes without reading device memory. Target addresses already include the layer offset. The default uses the lookup table. Opting into uniform addressing still requires a checked nonnegative step that reproduces every base in order. LVA input is rejected. The helper is isolated from Torch and the existing G path. Upload, launch and device completion are separate integration steps.
 
 ```sh
-python3 -m pytest --noconftest -q tests/ut/ops/test_avsg_deinterleave_contract.py
+python3 -m pytest --noconftest -q tests/ut/ops/test_avsg_deinterleave_contract.py tests/ut/ops/test_avsg_kidx_bridge.py
 op=csrc/attention/fused_quant_lightning_indexer_avsg_match
 c++ -std=c++17 -I"$hixl/include" -I"$hixl/src" "$op/tests/test_hixl_addrtrans_abi.cpp" -o /tmp/test_hixl_abi
 /tmp/test_hixl_abi
