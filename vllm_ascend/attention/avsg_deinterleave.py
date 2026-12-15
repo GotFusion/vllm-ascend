@@ -6,18 +6,53 @@ launcher and must finish consuming both banks before reusing the outputs.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import torch
 
-from .avsg_deinterleave_layout import PAGE_ROWS, validate_pool
+from .avsg_deinterleave_layout import PAGE_ROWS, PoolBinding
 
 TOPK = 2048
 MAX_BATCH = 128
 MAX_TILE = 320
 MAX_PAGES = 0xFFFFFF // PAGE_ROWS
 DMA_ALIGNMENT = 32
+STALE = 5
+
+
+@dataclass(frozen=True)
+class StepTag:
+    """Pool snapshot, layer, write sequence and ordered (request ID, generation) owners."""
+
+    pool: PoolBinding
+    layer: int
+    sequence: int
+    owners: tuple[tuple[str, int], ...]
+
+    def __post_init__(self):
+        if type(self.layer) is not int or self.layer not in self.pool.layers:
+            raise ValueError("unregistered layer")
+        if type(self.sequence) is not int or self.sequence < 0:
+            raise ValueError("invalid step sequence")
+        if not isinstance(self.owners, tuple) or not self.owners:
+            raise ValueError("missing owners")
+        seen = set()
+        for owner in self.owners:
+            if not isinstance(owner, tuple) or len(owner) != 2:
+                raise ValueError("invalid owner binding")
+            name, generation = owner
+            if not isinstance(name, str) or not name.strip() or name in seen:
+                raise ValueError("invalid or duplicate owner")
+            if type(generation) is not int or generation <= 0:
+                raise ValueError("invalid owner generation")
+            seen.add(name)
+
+
+class BridgeStep(NamedTuple):
+    current: StepTag
+    ready: StepTag | None
+    hot_regions: torch.Tensor  # Scheduler binding in request order, independent of G's hot table.
 
 
 class BridgeOutputs(NamedTuple):
@@ -25,6 +60,13 @@ class BridgeOutputs(NamedTuple):
     dst: torch.Tensor
     error: torch.Tensor
     first_i: torch.Tensor
+
+    def invalidate(self):
+        # No host reads. A skipped dispatch must never look like a successful all-hit step.
+        self.error.fill_(STALE)
+        self.first_i.fill_(-1)
+        self.src_kidx.fill_(-1)
+        self.dst.fill_(-1)
 
 
 def _check_tensor(name, tensor, shape, device, dtype=torch.int32, *, paged=False):
@@ -68,27 +110,44 @@ def _check_buffers(outputs: BridgeOutputs, inputs):
 class Q1Bridge:
     batch: int
     capacity: int
-    pool_rows: int
+    pool: PoolBinding
     tile: int
     padded: int
     device: torch.device
     out: BridgeOutputs
     launch: Callable | None
+    _last_sequence: dict[int, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
-    def from_indexer(self, mapping, counts, hot_table, *, candidate, main_table, seqused_k) -> BridgeOutputs:
+    @property
+    def pool_rows(self) -> int:
+        return self.pool.rows
+
+    def _accept_step(self, step: BridgeStep) -> bool:
+        tag = step.current
+        if tag.pool != self.pool or len(tag.owners) != self.batch or step.ready != tag:
+            return False
+        if tag.sequence <= self._last_sequence.get(tag.layer, -1):
+            return False
+        # A dispatched step consumes its sequence even on failure. Never reissue old work.
+        self._last_sequence[tag.layer] = tag.sequence
+        return True
+
+    def from_indexer(
+        self, mapping, counts, hot_table, *, candidate, main_table, seqused_k, step: BridgeStep | None = None
+    ) -> BridgeOutputs:
         """Translate G's compact miss destinations using the private post-G status."""
         if not isinstance(main_table, torch.Tensor) or main_table.ndim != 2 or not 1 <= main_table.size(1) <= MAX_PAGES:
             raise ValueError("invalid main_table width")
         _check_tensor("main_table", main_table, (self.batch, main_table.size(1)), self.device, paged=True)
         _check_tensor("candidate", candidate, (self.batch, 2 * self.capacity), self.device)
         _check_tensor("seqused_k", seqused_k, (self.batch,), self.device)
-        return self._run(mapping, counts, hot_table, candidate, main_table, seqused_k)
+        return self._run(mapping, counts, hot_table, candidate, main_table, seqused_k, step)
 
-    def from_main(self, mapping, counts, hot_table) -> BridgeOutputs:
+    def from_main(self, mapping, counts, hot_table, *, step: BridgeStep | None = None) -> BridgeOutputs:
         """Consume a verified main_kv_mapping result without a second page lookup."""
-        return self._run(mapping, counts, hot_table, None, None, None)
+        return self._run(mapping, counts, hot_table, None, None, None, step)
 
-    def _run(self, mapping, counts, hot_table, candidate, main_table, lengths):
+    def _run(self, mapping, counts, hot_table, candidate, main_table, lengths, step):
         _check_tensor("mapping", mapping, (self.batch, 1, TOPK, 2), self.device)
         _check_tensor("counts", counts, (self.batch, 1), self.device)
         _check_tensor("hot_table", hot_table, (self.batch, self.capacity // PAGE_ROWS), self.device)
@@ -96,11 +155,28 @@ class Q1Bridge:
         _check_tensor("dst", self.out.dst, (self.padded,), self.device)
         _check_tensor("error", self.out.error, (1,), self.device)
         _check_tensor("first_i", self.out.first_i, (1,), self.device, torch.int64)
-        inputs = (mapping, counts, hot_table, candidate, main_table, lengths)
+        regions = None
+        if step is not None:
+            regions = step.hot_regions
+            _check_tensor("hot_regions", regions, (self.batch,), self.device)
+        inputs = (mapping, counts, hot_table, candidate, main_table, lengths, regions)
         _check_buffers(self.out, (t for t in inputs if t is not None))
-        if self.device.type != "meta":
-            width, stride = (main_table.size(1), main_table.stride(0)) if main_table is not None else (0, 0)
+        if self.device.type == "meta":
+            return self.out
+        # Validate output aliases before writing anything. Only the standalone CPU
+        # contract tests may omit the scheduler and registration context.
+        self.out.invalidate()
+        if step is None:
+            if self.device.type != "cpu" or self._last_sequence:
+                raise ValueError("missing live bridge step")
+        elif not self._accept_step(step):
+            return self.out
+        width, stride = (main_table.size(1), main_table.stride(0)) if main_table is not None else (0, 0)
+        try:
             self.launch(*inputs, *self.out, self.batch, self.capacity, width, stride, self.pool_rows, self.padded)
+        except Exception:
+            self.out.invalidate()
+            raise
         return self.out
 
 
@@ -112,7 +188,7 @@ def prepare_bridge(
         raise ValueError("expected a transport manifest")
     if "deinterleave" not in manifest:
         return None
-    rows = validate_pool(manifest["deinterleave"])
+    pool = PoolBinding.bind(manifest["deinterleave"])
     if type(batch) is not int or not 0 <= batch <= MAX_BATCH:
         raise ValueError("invalid Q1 batch")
     if type(capacity) is not int or capacity not in (4096, 8192):
@@ -136,4 +212,6 @@ def prepare_bridge(
         torch.empty(1, device=device, dtype=torch.int32),
         torch.empty(1, device=device, dtype=torch.int64),
     )
-    return Q1Bridge(batch, capacity, rows, tile, padded, out.src_kidx.device, out, launch)
+    if device.type != "meta":
+        out.invalidate()
+    return Q1Bridge(batch, capacity, pool, tile, padded, out.src_kidx.device, out, launch)

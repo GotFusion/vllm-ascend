@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-side validation of the v1 AVSG interleaved cold-pool manifest."""
 
+import json
+from dataclasses import dataclass, field
 from itertools import pairwise
 
 PAGE_ROWS = 128
@@ -9,6 +11,21 @@ _BANK_WIDTHS = (("kv", 1024), ("rope", 128))
 _MAX_TARGETS = 16
 _INT32_MAX = (1 << 31) - 1
 _INT64_MAX = (1 << 63) - 1
+
+
+@dataclass(frozen=True)
+class PoolBinding:
+    """Immutable identity of the complete registered layout, built only at bind time."""
+
+    rows: int
+    layers: frozenset[int]
+    _identity: str = field(repr=False)
+
+    @classmethod
+    def bind(cls, pool: dict) -> "PoolBinding":
+        rows = validate_pool(pool)
+        # Ignore object key order but preserve target order, addresses, rights and generation.
+        return cls(rows, frozenset(layer["id"] for layer in pool["layers"]), json.dumps(pool, sort_keys=True))
 
 
 def _fields(obj: dict, name: str, *keys: str) -> None:

@@ -72,15 +72,22 @@ The [private Q1 bridge](../../../vllm_ascend/attention/avsg_deinterleave.py) is 
 - Use `from_main` for a validated service `main_kv_mapping` result. It takes no candidate or main page table.
 - Both write the same preallocated `src_kidx:int64[D]`, `dst:int32[D]`, `error:int32[1]` and `first_i:int64[1]`. Position `i=t*2048+j` stays fixed. Unused positions and all positions on failure are -1. Check the error before consuming either bank. A successful bridge step alone cannot authorize publication. Reuse a bucket only after both consumers finish.
 
-The [standalone AIV source](deinterleave/avsg_kidx_bridge.asc) uses one core for the batch. The CPU test compiles this source with scalar stubs and injects a test launcher. Meta validates the tensor contract without launching. The device build, stream-aware binding and cache visibility checks are pending.
+For consecutive steps, bind an immutable pool snapshot at registration. Pass `step=BridgeStep(current, ready, hot_regions)` to either entry point. Each tag carries the registration snapshot, layer, sequence and ordered request IDs with their generations. The scheduler supplies independent int32 hot region IDs of shape `[B]`. The bridge compares these to the hot table even for hits. Standalone CPU tests may omit the step until the first checked call. A live invocation always requires it.
+
+The bridge marks the outputs stale before dispatch. A skipped launch or stale binding leaves error 5 and both row arrays filled with -1. An all-hit batch has the same empty arrays with error 0. A failed candidate must be discarded. Retry from committed status with a new sequence. After a host validation exception abort the chain without consuming the buffers. Drain or isolate outstanding work on asynchronous failure.
+
+The [standalone AIV source](deinterleave/avsg_kidx_bridge.asc) uses one core for the batch. The CPU test compiles this source with scalar stubs and injects a test launcher. Its private argument list now includes the region tensor after the key lengths. The G operator is unchanged. Meta validates the tensor contract without launching. The device build, stream-aware binding and cache visibility checks are pending.
 
 Run the replay from the repository root. The standalone host tests need the HIXL source headers from `hixl_0327_d2d_fabric` at `93dec1d`. Set the local shell variable `hixl` to that checkout. These tests run without a device.
 
 [PrepareLaunch](avsg_hixl_kidx.h) builds the two v2 metadata records for a single bank and a nonempty batch. It accepts an explicit stream and four disjoint 32-byte-aligned device spans (auxiliary storage, indices, zero lengths and local addresses). It checks sizes without reading device memory. Target addresses already include the layer offset. The default uses the lookup table. Opting into uniform addressing still requires a checked nonnegative step that reproduces every base in order. LVA input is rejected. The helper is isolated from Torch and the existing G path. Upload, launch and device completion are separate integration steps.
 
 ```sh
-python3 -m pytest --noconftest -q tests/ut/ops/test_avsg_deinterleave_contract.py tests/ut/ops/test_avsg_kidx_bridge.py
+python3 -m pytest --noconftest -q tests/ut/ops/test_avsg_deinterleave_contract.py tests/ut/ops/test_avsg_kidx_bridge.py tests/ut/ops/test_avsg_bridge_recovery.py
 op=csrc/attention/fused_quant_lightning_indexer_avsg_match
+clang++ -std=c++17 -O1 -Wno-attributes -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -I"$op/tests/bridge_stub" "$op/tests/test_avsg_bridge_rejection.cpp" -o /tmp/test_avsg_bridge_rejection
+/tmp/test_avsg_bridge_rejection
 c++ -std=c++17 -I"$hixl/include" -I"$hixl/src" "$op/tests/test_hixl_addrtrans_abi.cpp" -o /tmp/test_hixl_abi
 /tmp/test_hixl_abi
 c++ -std=c++17 -I"$hixl/include" -I"$hixl/src" "$op/tests/test_hixl_kidx.cpp" -o /tmp/test_hixl_kidx

@@ -50,25 +50,6 @@ def launch(tmp_path_factory):
 
 def compile_bridge(build):
     # Only scalar GM access is replayed. This stub makes no claims about cache visibility.
-    (build / "kernel_operator.h").write_text(
-        """#include <cstdint>
-#define __aicore__
-#define __global__
-#define __gm__
-using GM_ADDR = uint8_t*;
-namespace AscendC {
-constexpr unsigned GetBlockIdx() { return 0; }
-template<class T> struct GlobalTensor {
-    T* p;
-    void SetGlobalBuffer(T* base, unsigned) { p = base; }
-    void SetValue(unsigned i, T value) { p[i] = value; }
-};
-enum class CacheLine { ENTIRE_DATA_CACHE };
-enum class DcciDst { CACHELINE_OUT };
-template<class T, CacheLine, DcciDst> void DataCacheCleanAndInvalid(GlobalTensor<T>) {}
-}
-"""
-    )
     lib = build / "bridge.so"
     subprocess.run(
         [
@@ -85,7 +66,7 @@ template<class T, CacheLine, DcciDst> void DataCacheCleanAndInvalid(GlobalTensor
             "-fsanitize-undefined-trap-on-error",
             "-shared",
             "-fPIC",
-            f"-I{build}",
+            f"-I{OP / 'tests/bridge_stub'}",
             OP / "deinterleave/avsg_kidx_bridge.asc",
             "-o",
             lib,
@@ -94,25 +75,25 @@ template<class T, CacheLine, DcciDst> void DataCacheCleanAndInvalid(GlobalTensor
     )
     kernel = ctypes.CDLL(str(lib)).AvsgKidxBridge
     kernel.restype = None
-    kernel.argtypes = [ctypes.c_void_p] * 10 + [ctypes.c_uint32] * 6
+    kernel.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_uint32] * 6
 
     def run(*args):
-        buffers, sizes = args[:10], args[10:]
+        buffers, sizes = args[:11], args[11:]
         assert all(t is None or t.device.type == "cpu" for t in buffers)
         kernel(*(t.data_ptr() if t is not None else None for t in buffers), *sizes)
 
     return run
 
 
-def make_inputs(device="cpu"):
+def make_inputs(device="cpu", capacity=CAPACITY):
     # Reordered owners, padded main page table, poisoned hash words and Indexer sources.
-    hot = torch.arange(CAPACITY // PAGE, dtype=torch.int32, device=device)
-    hot = torch.stack((hot + 2 * (CAPACITY // PAGE), hot))
+    hot = torch.arange(capacity // PAGE, dtype=torch.int32, device=device)
+    hot = torch.stack((hot + 2 * (capacity // PAGE), hot))
     mapping = torch.full((2, 1, K, 2), -1, dtype=torch.int32, device=device)
     mapping[0, 0, 0, 0] = 257
-    mapping[0, 0, 0, 1] = 2 * CAPACITY + 7
+    mapping[0, 0, 0, 1] = 2 * capacity + 7
     mapping[1, 0, 0, 1] = 0
-    candidate = torch.full((2, CAPACITY * 2), -1, dtype=torch.int32, device=device)
+    candidate = torch.full((2, capacity * 2), -1, dtype=torch.int32, device=device)
     candidate[0, 14] = (1 << 24) | 129
     candidate[1, 0] = 0
     return dict(
