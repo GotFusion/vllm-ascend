@@ -1,0 +1,53 @@
+{
+  "deinterleave": {
+    "version": 1,
+    "pool_id": "fixture",
+    "generation": 7,
+    "row_space": "main_physical",
+    "transport": "kvgather_read",
+    "dtype": "bfloat16",
+    "page_rows": 128,
+    "stripe_rows": 128,
+    "rows_per_target": 2304,
+    "banks": {
+      "kv": {"row_bytes": 1024, "stride_bytes": 1024, "page_bytes": 131072},
+      "rope": {"row_bytes": 128, "stride_bytes": 128, "page_bytes": 16384}
+    },
+    "layers": [
+      {"id": 0, "kv_offset": 0, "rope_offset": 0},
+      {"id": 1, "kv_offset": 2359296, "rope_offset": 294912}
+    ],
+    "targets": [
+      {
+        "peer": "peer-3",
+        "kv": {"base": 4563402752, "bytes": 4718592, "channel": "peer-3-kv", "access": "rw"},
+        "rope": {"base": 11005853696, "bytes": 589824, "channel": "peer-3-rope", "access": "rw"}
+      },
+      {
+        "peer": "peer-7",
+        "kv": {"base": 6174015488, "bytes": 4718592, "channel": "peer-7-kv", "access": "rw"},
+        "rope": {"base": 9932111872, "bytes": 589824, "channel": "peer-7-rope", "access": "rw"}
+      },
+      {
+        "peer": "peer-2",
+        "kv": {"base": 5100273664, "bytes": 4718592, "channel": "peer-2-kv", "access": "rw"},
+        "rope": {"base": 14227079168, "bytes": 589824, "channel": "peer-2-rope", "access": "rw"}
+      },
+      {
+        "peer": "peer-0",
+        "kv": {"base": 8589934592, "bytes": 4718592, "channel": "peer-0-kv", "access": "rw"},
+        "rope": {"base": 12616466432, "bytes": 589824, "channel": "peer-0-rope", "access": "rw"}
+      }
+    ]
+  },
+  "request": {
+    "owner": "request-A",
+    "owner_generation": 3,
+    "hot_region": 2,
+    "index_page_prefix": [0, 2, 1],
+    "main_page_prefix": [0, 5, 2, 3, 4, 1],
+    "first_tokens": [129, 0, 256, 511, 9215],
+    "replace_position": 17,
+    "new_token": 3000
+  }
+}
