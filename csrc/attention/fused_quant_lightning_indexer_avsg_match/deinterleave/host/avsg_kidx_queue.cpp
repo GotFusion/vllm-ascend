@@ -44,7 +44,7 @@ extern "C" int32_t AvsgQueueBridge(const AvsgBridgeCall* call)
     });
 }
 
-extern "C" int32_t AvsgQueueBanks(const AvsgHixlBridge* bridge, void* stream, const AvsgKidxLaunch* kv,
+extern "C" int32_t AvsgQueueBanksV2(const AvsgHixlBridge* bridge, void* stream, const AvsgKidxLaunch* kv,
                                    const AvsgKidxLaunch* rope, const AvsgCheckCall* check)
 {
     if (!bridge || !stream || !kv || !rope || !check || !Valid(*kv) || !Valid(*rope) ||

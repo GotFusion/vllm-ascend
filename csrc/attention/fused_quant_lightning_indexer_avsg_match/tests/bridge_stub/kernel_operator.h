@@ -11,7 +11,13 @@ using GM_ADDR = uint8_t*;
 
 namespace AscendC
 {
-constexpr unsigned GetBlockIdx() { return 0; }
+// Each CPU test thread drives its own serial schedule. Single-block tests default to block zero.
+inline unsigned& ReplayBlock()
+{
+    static thread_local unsigned block = 0;
+    return block;
+}
+inline unsigned GetBlockIdx() { return ReplayBlock(); }
 
 template <class T> struct GlobalTensor {
     T* data;

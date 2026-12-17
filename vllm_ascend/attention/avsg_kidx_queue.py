@@ -9,7 +9,7 @@ from .avsg_deinterleave_buffers import ResidentBuffers, ResidentPool
 from .avsg_kidx_metadata import _Launch
 
 _BRIDGE_ARGS = 11
-_CHECK_ARGS = 14
+_CHECK_ARGS = 15
 
 
 class _BridgeCall(Structure):
@@ -39,8 +39,8 @@ class _Queue:
         lib.AvsgHixlOpen.argtypes = [c_char_p, POINTER(c_void_p)]
         lib.AvsgHixlClose.argtypes = [POINTER(c_void_p)]
         lib.AvsgQueueBridge.argtypes = [POINTER(_BridgeCall)]
-        lib.AvsgQueueBanks.argtypes = [c_void_p, c_void_p, POINTER(_Launch), POINTER(_Launch), POINTER(_CheckCall)]
-        lib.AvsgHixlOpen.restype = lib.AvsgQueueBridge.restype = lib.AvsgQueueBanks.restype = c_int32
+        lib.AvsgQueueBanksV2.argtypes = [c_void_p, c_void_p, POINTER(_Launch), POINTER(_Launch), POINTER(_CheckCall)]
+        lib.AvsgHixlOpen.restype = lib.AvsgQueueBridge.restype = lib.AvsgQueueBanksV2.restype = c_int32
         lib.AvsgHixlClose.restype = None
         self.lib = lib
         self.handle = c_void_p()
@@ -57,11 +57,24 @@ class _Queue:
         kv, rope = buffers.kv, buffers.rope
         stream, *a = kv.launch
         other, *b = rope.launch
-        if stream != other or buffers.bases is None:
-            raise ValueError("missing bases or inconsistent bank streams")
+        if stream != other or buffers.bases is None or buffers.partials is None:
+            raise ValueError("missing checked buffers or inconsistent bank streams")
         targets = buffers.bases.size(1)
         # rva starts the four contiguous int64 columns in each validated aux image.
-        tensors = (counts, src, dst, mapping, regions, error, first, kv.rva, rope.rva, buffers.bases, *buffers.state)
+        tensors = (
+            counts,
+            src,
+            dst,
+            mapping,
+            regions,
+            error,
+            first,
+            kv.rva,
+            rope.rva,
+            buffers.bases,
+            *buffers.state,
+            buffers.partials,
+        )
         call = _CheckCall(
             tuple(t.data_ptr() for t in tensors),
             bridge.batch,
@@ -71,7 +84,7 @@ class _Queue:
             bridge.pool_rows // targets,
         )
         _check(
-            self.lib.AvsgQueueBanks(self.handle, stream, byref(_Launch(*a)), byref(_Launch(*b)), byref(call)),
+            self.lib.AvsgQueueBanksV2(self.handle, stream, byref(_Launch(*a)), byref(_Launch(*b)), byref(call)),
             "translation enqueue",
         )
 

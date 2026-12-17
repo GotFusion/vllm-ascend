@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU scalar replay of the dual-bank precheck. Addresses are synthetic and never dereferenced."""
+"""Serial CPU replay of the sharded precheck and reduction. No concurrency or device cache model."""
 
 import ctypes
 import subprocess
@@ -13,6 +13,8 @@ BATCH, TOPK, CAPACITY = 2, 2048, 4096
 STRIPE, ROWS, TILE = 128, 512, 320
 PADDED = (BATCH * TOPK + TILE - 1) // TILE * TILE
 INPUT, ADDRESS, STALE = 3, 4, 5
+SHARDS, PARTIAL_WORDS = 32, 8
+BLOCKS = range(SHARDS)
 
 
 @pytest.fixture(scope="module")
@@ -34,16 +36,24 @@ def precheck(tmp_path_factory):
             "-shared",
             "-fPIC",
             f"-I{OP / 'tests/bridge_stub'}",
-            OP / "deinterleave/avsg_kidx_precheck.asc",
+            f"-I{OP / 'deinterleave'}",
+            "-",
             "-o",
             lib,
         ],
+        input=(
+            b'#include "avsg_kidx_precheck.asc"\n'
+            b'extern "C" void SelectBlock(unsigned i) { AscendC::ReplayBlock() = i; }\n'
+        ),
         check=True,
     )
-    kernel = ctypes.CDLL(str(lib)).AvsgKidxPrecheck
-    kernel.restype = None
-    kernel.argtypes = [ctypes.c_void_p] * 14 + [ctypes.c_uint32] * 5
-    return kernel
+    kernels = ctypes.CDLL(str(lib))
+    kernels.SelectBlock.argtypes = [ctypes.c_uint]
+    kernels.AvsgKidxPrecheck.argtypes = [ctypes.c_void_p] * 11 + [ctypes.c_uint32] * 5
+    kernels.AvsgKidxFinish.argtypes = [ctypes.c_void_p] * 5
+    for fn in (kernels.SelectBlock, kernels.AvsgKidxPrecheck, kernels.AvsgKidxFinish):
+        fn.restype = None
+    return kernels
 
 
 class Batch:
@@ -60,6 +70,7 @@ class Batch:
         peer = np.arange(1, targets + 1, dtype=np.int64)
         self.bases = np.stack((peer**2 + 10, peer**2 + 1000)) << 32
         self.state = tuple(np.zeros(1, dtype) for dtype in (np.int32, np.int32, np.int64, np.int32))
+        self.partials = np.empty((SHARDS, PARTIAL_WORDS), np.int64)
         self.populate()
 
     def populate(self, *, all_hit=False):
@@ -83,9 +94,10 @@ class Batch:
             self.kv[:, i] = self.bases[0, peer] + local * 1024, peer, 1024, 1
             self.rope[:, i] = self.bases[1, peer] + local * 128, peer, 128, 1
 
-    def check(self, kernel, error=0, first=-1, *, initial=(0, 0, -1, 0), phase=2):
+    def check(self, kernels, error=0, first=-1, *, initial=(0, 0, -1, 0), phase=2, order=BLOCKS):
         for field, value in zip(self.state, initial):
             field.fill(value)
+        self.partials.fill(0)
         args = (
             self.counts,
             self.src,
@@ -97,9 +109,14 @@ class Batch:
             self.kv,
             self.rope,
             self.bases,
-            *self.state,
+            self.partials,
         )
-        kernel(*(a.ctypes.data for a in args), BATCH, CAPACITY, PADDED, self.bases.shape[1], ROWS)
+        pointers = [a.ctypes.data for a in args]
+        for block in order:
+            kernels.SelectBlock(block)
+            kernels.AvsgKidxPrecheck(*pointers, BATCH, CAPACITY, PADDED, self.bases.shape[1], ROWS)
+        kernels.SelectBlock(0)
+        kernels.AvsgKidxFinish(self.partials.ctypes.data, *(field.ctypes.data for field in self.state))
         assert tuple(field[0] for field in self.state) == (phase, error, first, 0)
 
 
@@ -167,3 +184,22 @@ def test_source_outside_registered_rows(precheck, source):
     batch = Batch(4)
     batch.src[TOPK] = source
     batch.check(precheck, ADDRESS, TOPK)
+
+
+@pytest.mark.parametrize("stride", [1, -1, 7])
+def test_first_error_independent_of_shard_order(precheck, stride):
+    batch = Batch(8)
+    batch.rope[0, 1] -= 128
+    batch.mapping[1, 0, 0, 1] += 1
+    batch.kv[1, -1] = -2
+    order = [(SHARDS - 1 + i * stride) % SHARDS for i in BLOCKS]
+    batch.check(precheck, ADDRESS, 1, order=order)
+
+
+@pytest.mark.parametrize("missing", [0, SHARDS // 2, SHARDS - 1])
+def test_missing_shard_cannot_reuse_previous_success(precheck, missing):
+    batch = Batch(4)
+    batch.populate(all_hit=True)
+    batch.check(precheck)
+    batch.check(precheck, STALE, order=[i for i in BLOCKS if i != missing])
+    batch.check(precheck)

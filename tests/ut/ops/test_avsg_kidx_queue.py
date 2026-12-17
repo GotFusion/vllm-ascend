@@ -69,6 +69,7 @@ def make_step(stream=STREAM, blocks=13):
         kv=bank(0),
         rope=bank(131072),
         bases=torch.zeros((2, 4), dtype=torch.int64),
+        partials=torch.zeros((32, 8), dtype=torch.int64),
         state=(scalar(), scalar(), scalar(-1, torch.int64), scalar()),
     )
 

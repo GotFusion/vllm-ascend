@@ -16,6 +16,8 @@ _BANKS = frozenset(("kv", "rope"))
 _QUANT_MODES = (1, 3, 5)
 _MAX_POINTER = (1 << 64) - 1
 _UNWRITTEN_PEER = -2  # Distinct from a correctly translated invalid lane (-1).
+_CHECK_PARTS = 32
+_CHECK_WORDS = 8  # int64 words per AIV. Keep each writer on its own cache line.
 
 
 @dataclass(frozen=True)
@@ -61,9 +63,12 @@ class ResidentBuffers(NamedTuple):
     rope: BankBuffers
     state: BatchState
     bases: torch.Tensor | None = None
+    partials: torch.Tensor | None = None
 
     def reset(self):
         self.state.reset()
+        if self.partials is not None:
+            self.partials.zero_()  # A skipped shard cannot reuse an old successful result.
         for bank in (self.kv, self.rope):
             # A missed launch cannot reuse last step's packets. The translation
             # overwrites the remaining columns, including the aligned tail.
@@ -83,6 +88,8 @@ class ResidentBuffers(NamedTuple):
         yield from self.state
         if self.bases is not None:
             yield self.bases
+        if self.partials is not None:
+            yield self.partials
 
     def layout(self):
         # HIXL records contain raw pointers. Even a same-shaped Tensor.set_
@@ -189,6 +196,7 @@ class ResidentPool:
             torch.zeros_like(bridge.out.error),
         )
         bases = None
+        partials = None
         if self._translate_and_check is not None:
             # Use the registration snapshot, independently of both HIXL tiling images.
             bases = torch.tensor(
@@ -196,7 +204,10 @@ class ResidentPool:
                 dtype=torch.int64,
                 device=self._device,
             )
-        buffers = ResidentBuffers(bridge, lengths, kv, rope, state, bases)
+            partials = torch.empty((_CHECK_PARTS, _CHECK_WORDS), dtype=torch.int64, device=self._device)
+            if partials.data_ptr() % (_CHECK_WORDS * partials.element_size()):
+                raise ValueError("precheck storage must be cache-line aligned")
+        buffers = ResidentBuffers(bridge, lengths, kv, rope, state, bases, partials)
         slot = _Slot(buffers, buffers.layout(), stream.stream_id if stream is not None else None)
         self._register(buffers)
         self._slots[key] = slot

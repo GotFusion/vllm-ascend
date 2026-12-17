@@ -429,6 +429,8 @@ def test_dual_bank_launcher_reuse_and_partial_failure(api, fake_metadata, key, l
 
     def translate(buffers, mapping, counts, regions):
         assert buffers.bases.dtype == torch.int64 and buffers.bases.tolist() == expected
+        assert buffers.partials.shape == (32, 8) and not buffers.partials.any()
+        buffers.partials.fill_(-1)
         assert mapping is inputs["mapping"] and counts is inputs["counts"] and regions is ticket.step.hot_regions
         assert not buffers.state.publish and buffers.bridge.out.src_kidx.eq(-1).all()
         for bank in (buffers.kv, buffers.rope):
