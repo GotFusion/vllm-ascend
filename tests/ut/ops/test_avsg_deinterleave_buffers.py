@@ -324,6 +324,32 @@ def test_reject_aliased_banks_before_install(api, pool, key, cross_slot):
     assert pool.close()
 
 
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("failure", [False, True])
+def test_inputs_survive_until_release_or_drain(api, pool, key, mapped, failure):
+    pool.reserve(key)
+    ticket = acquire(api, pool, key, 1)
+    inputs = harness.make_inputs()
+    if mapped:
+        inputs = {name: inputs[name] for name in ("mapping", "counts", "hot_table")}
+    refs = [weakref.ref(tensor) for tensor in inputs.values()]
+    pool.run_bridge(ticket, mapped=mapped, **inputs)
+    del inputs
+    pool.complete(ticket, "kv")
+    assert all(ref() is not None for ref in refs)
+    if failure:
+        pool.quarantine(ticket)
+        assert not pool.close()
+        assert all(ref() is not None for ref in refs)
+        pool.drained(ticket)
+    else:
+        pool.complete(ticket, "rope")
+        assert all(ref() is not None for ref in refs)
+        pool.release(ticket)
+    assert all(ref() is None for ref in refs)
+    assert pool.close()
+
+
 def test_shutdown_releases_allocations_only_after_drain(api, pool, key):
     pool.reserve(key)
     ticket = acquire(api, pool, key, 1)

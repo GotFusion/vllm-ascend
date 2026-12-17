@@ -95,12 +95,14 @@ class _Slot:
     buffers: ResidentBuffers
     layout: tuple
     ticket: Ticket | None = None
+    inputs: tuple[torch.Tensor, ...] = ()
     started: bool = False
     quarantined: bool = False
     completed: set[str] = field(default_factory=set)
 
     def reclaim(self):
         self.ticket = None
+        self.inputs = ()
         self.started = False
         self.quarantined = False
         self.completed.clear()
@@ -233,7 +235,10 @@ class ResidentPool:
             if buffers.layout() != slot.layout:
                 self._closing = True
                 raise RuntimeError("resident storage changed, rebuild the pool")
-            self._check_inputs((*inputs.values(), ticket.step.hot_regions), buffers.bridge.device)
+            # Queued launches may retain only raw pointers, even on partial failure.
+            # The ticket owns hot_regions. Keep the other inputs until release or drain.
+            slot.inputs = tuple(inputs.values())
+            self._check_inputs((*slot.inputs, ticket.step.hot_regions), buffers.bridge.device)
             buffers.reset()
             run = buffers.bridge.from_main if mapped else buffers.bridge.from_indexer
             run(step=ticket.step, **inputs)
