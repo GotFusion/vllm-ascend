@@ -61,7 +61,7 @@ def finish(pool, ticket):
 
 
 @pytest.fixture
-def pool(api, launch, monkeypatch):
+def fake_metadata(api, monkeypatch):
     buffers = api[0]
 
     class FakeMetadata:
@@ -75,7 +75,11 @@ def pool(api, launch, monkeypatch):
             return buffers.BankBuffers(aux, torch.zeros_like(lengths), *views, (stream, 0, 0, 0))
 
     monkeypatch.setattr(buffers, "KidxMetadata", FakeMetadata)
-    return buffers.ResidentPool(read_manifest(), device="cpu", context=CONTEXT, launch=launch, metadata_library=None)
+
+
+@pytest.fixture
+def pool(api, launch, fake_metadata):
+    return api[0].ResidentPool(read_manifest(), device="cpu", context=CONTEXT, launch=launch, metadata_library=None)
 
 
 def test_disabled_or_empty(api, key):
@@ -412,3 +416,46 @@ def test_shutdown_releases_allocations_only_after_drain(api, pool, key):
     pool.drained(ticket)
     assert pool.close()
     assert all(ref() is None for ref in refs)
+
+
+def test_dual_bank_launcher_reuse_and_partial_failure(api, fake_metadata, key, launch):
+    manifest = read_manifest()
+    layer = next(item for item in manifest["deinterleave"]["layers"] if item["id"] == key.layer)
+    expected = [
+        [target[name]["base"] + layer[f"{name}_offset"] for target in manifest["deinterleave"]["targets"]]
+        for name in ("kv", "rope")
+    ]
+    submitted = []
+
+    def translate(buffers, mapping, counts, regions):
+        assert buffers.bases.dtype == torch.int64 and buffers.bases.tolist() == expected
+        assert mapping is inputs["mapping"] and counts is inputs["counts"] and regions is ticket.step.hot_regions
+        assert not buffers.state.publish and buffers.bridge.out.src_kidx.eq(-1).all()
+        for bank in (buffers.kv, buffers.rope):
+            assert bank.dev.eq(-2).all() and bank.cnt.eq(0).all()
+        submitted.append(buffers.bases.data_ptr())
+        buffers.kv.dev.fill_(-1)
+        if len(submitted) == 2:
+            raise RuntimeError("second bank failed")
+        buffers.rope.dev.fill_(-1)
+
+    checked = api[0].ResidentPool(
+        manifest, device="cpu", context=CONTEXT, launch=launch, metadata_library=None, translate_and_check=translate
+    )
+    manifest["deinterleave"]["targets"].reverse()
+    checked.reserve(key)
+    inputs = harness.make_inputs()
+    inputs["counts"].zero_()
+    for seq in range(1, 4):
+        ticket = acquire(api, checked, key, seq)
+        if seq == 2:
+            with pytest.raises(RuntimeError, match="second bank failed"):
+                checked.run_bridge(ticket, mapped=False, **inputs)
+            with pytest.raises(RuntimeError, match="safe"):
+                checked.release(ticket)
+            checked.drained(ticket)
+        else:
+            checked.run_bridge(ticket, mapped=False, **inputs)
+            finish(checked, ticket)
+    assert len(submitted) == 3 and len(set(submitted)) == 1
+    assert checked.close()

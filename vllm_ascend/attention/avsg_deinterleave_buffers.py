@@ -15,6 +15,7 @@ from .avsg_kidx_metadata import BankBuffers, KidxMetadata
 _BANKS = frozenset(("kv", "rope"))
 _QUANT_MODES = (1, 3, 5)
 _MAX_POINTER = (1 << 64) - 1
+_UNWRITTEN_PEER = -2  # Distinct from a correctly translated invalid lane (-1).
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,7 @@ class ResidentBuffers(NamedTuple):
     kv: BankBuffers
     rope: BankBuffers
     state: BatchState
+    bases: torch.Tensor | None = None
 
     def reset(self):
         self.state.reset()
@@ -67,6 +69,9 @@ class ResidentBuffers(NamedTuple):
             # overwrites the remaining columns, including the aligned tail.
             bank.cnt.zero_()
             bank.local.zero_()
+            if self.bases is not None:
+                # Detect a skipped bank even on two consecutive all-hit steps.
+                bank.dev.fill_(_UNWRITTEN_PEER)
 
     def allocations(self):
         # Table views and the shared kidx/len are accounted for exactly once.
@@ -76,6 +81,8 @@ class ResidentBuffers(NamedTuple):
             yield bank.aux
             yield bank.local
         yield from self.state
+        if self.bases is not None:
+            yield self.bases
 
     def layout(self):
         # HIXL records contain raw pointers. Even a same-shaped Tensor.set_
@@ -116,7 +123,7 @@ class ResidentPool:
     object going out of scope is never a completion. Keep the pool until close succeeds.
     """
 
-    def __init__(self, manifest: dict, *, device, context: int, launch, metadata_library):
+    def __init__(self, manifest: dict, *, device, context: int, launch, metadata_library, translate_and_check=None):
         if not isinstance(manifest, dict) or type(context) is not int or not 0 < context <= _MAX_POINTER:
             raise ValueError("invalid manifest or context")
         self._manifest = {"deinterleave": deepcopy(manifest["deinterleave"])} if "deinterleave" in manifest else {}
@@ -125,6 +132,9 @@ class ResidentPool:
             raise ValueError("resident buffers require a concrete device")
         self._context = context
         self._launch = launch
+        if translate_and_check is not None and not callable(translate_and_check):
+            raise TypeError("expected a dual-bank launcher")
+        self._translate_and_check = translate_and_check
         self._library = metadata_library
         self._metadata = None
         self._slots: dict[Bucket, _Slot] = {}
@@ -178,7 +188,15 @@ class ResidentPool:
             torch.full_like(bridge.out.first_i, -1),
             torch.zeros_like(bridge.out.error),
         )
-        buffers = ResidentBuffers(bridge, lengths, kv, rope, state)
+        bases = None
+        if self._translate_and_check is not None:
+            # Use the registration snapshot, independently of both HIXL tiling images.
+            bases = torch.tensor(
+                [[t[name]["base"] + layer[f"{name}_offset"] for t in pool["targets"]] for name in ("kv", "rope")],
+                dtype=torch.int64,
+                device=self._device,
+            )
+        buffers = ResidentBuffers(bridge, lengths, kv, rope, state, bases)
         slot = _Slot(buffers, buffers.layout(), stream.stream_id if stream is not None else None)
         self._register(buffers)
         self._slots[key] = slot
@@ -255,6 +273,8 @@ class ResidentPool:
             buffers.reset()
             run = buffers.bridge.from_main if mapped else buffers.bridge.from_indexer
             run(step=ticket.step, **inputs)
+            if self._translate_and_check is not None:
+                self._translate_and_check(buffers, inputs["mapping"], inputs["counts"], ticket.step.hot_regions)
         except Exception:
             slot.quarantined = True
             raise
