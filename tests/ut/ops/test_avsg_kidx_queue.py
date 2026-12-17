@@ -80,7 +80,10 @@ def test_queued_records_outlive_python_call(api, fail_at, trace):
     queue = module._Queue(lib, lib)
     batch = make_step()
     mapping, counts, hot, regions = torch.zeros((4, 1), dtype=torch.int32).unbind()
-    queue.bridge(mapping, counts, hot, None, None, None, regions, *batch.bridge.out, 2, 4096, 0, 0, 2048, 4160)
+    scratch = torch.zeros((2, 8), dtype=torch.int64)
+    queue.bridge(
+        mapping, counts, hot, None, None, None, regions, *batch.bridge.out, 2, 4096, 0, 0, 2048, 4160, scratch=scratch
+    )
     queue.translate(batch, mapping, counts, regions)
     assert batch.bridge.out[2] == 5
     assert queue.lib.Replay(fail_at) == trace

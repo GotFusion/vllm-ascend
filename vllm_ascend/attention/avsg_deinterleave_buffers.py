@@ -64,11 +64,14 @@ class ResidentBuffers(NamedTuple):
     state: BatchState
     bases: torch.Tensor | None = None
     partials: torch.Tensor | None = None
+    row_partials: torch.Tensor | None = None
 
     def reset(self):
         self.state.reset()
         if self.partials is not None:
             self.partials.zero_()  # A skipped shard cannot reuse an old successful result.
+        if self.row_partials is not None:
+            self.row_partials.zero_()
         for bank in (self.kv, self.rope):
             # A missed launch cannot reuse last step's packets. The translation
             # overwrites the remaining columns, including the aligned tail.
@@ -90,6 +93,8 @@ class ResidentBuffers(NamedTuple):
             yield self.bases
         if self.partials is not None:
             yield self.partials
+        if self.row_partials is not None:
+            yield self.row_partials
 
     def layout(self):
         # HIXL records contain raw pointers. Even a same-shaped Tensor.set_
@@ -157,6 +162,10 @@ class ResidentPool:
     def _current_stream(self):
         return torch.npu.current_stream() if self._device.type == "npu" else None
 
+    def _bind_rows(self, bridge):
+        # The standalone bridge and CPU replay do not use a multi-block launcher.
+        return bridge, None
+
     def reserve(self, key: Bucket) -> bool:
         """Allocate once per graph bucket, stream and lane, before any work is submitted."""
         if self._closing:
@@ -182,6 +191,7 @@ class ResidentPool:
         )
         if bridge is None:
             return False
+        bridge, row_partials = self._bind_rows(bridge)
         if self._metadata is None:
             self._metadata = KidxMetadata(self._library)
         pool = self._manifest["deinterleave"]
@@ -207,7 +217,7 @@ class ResidentPool:
             partials = torch.empty((_CHECK_PARTS, _CHECK_WORDS), dtype=torch.int64, device=self._device)
             if partials.data_ptr() % (_CHECK_WORDS * partials.element_size()):
                 raise ValueError("precheck storage must be cache-line aligned")
-        buffers = ResidentBuffers(bridge, lengths, kv, rope, state, bases, partials)
+        buffers = ResidentBuffers(bridge, lengths, kv, rope, state, bases, partials, row_partials)
         slot = _Slot(buffers, buffers.layout(), stream.stream_id if stream is not None else None)
         self._register(buffers)
         self._slots[key] = slot

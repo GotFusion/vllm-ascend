@@ -3,17 +3,23 @@
 
 import ctypes
 from ctypes import POINTER, Structure, byref, c_char_p, c_int32, c_uint32, c_void_p
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
+
+import torch
 
 from .avsg_deinterleave_buffers import ResidentBuffers, ResidentPool
 from .avsg_kidx_metadata import _Launch
 
 _BRIDGE_ARGS = 11
 _CHECK_ARGS = 15
+_MAX_ROW_WRITERS = 32
+_ROW_WORDS = 8
 
 
 class _BridgeCall(Structure):
-    _fields_ = [("args", c_void_p * _BRIDGE_ARGS)] + [
+    _fields_ = [("args", c_void_p * (_BRIDGE_ARGS + 1))] + [
         (field, c_uint32) for field in ("batch", "capacity", "width", "stride", "rows", "padded")
     ]
 
@@ -38,18 +44,18 @@ class _Queue:
         lib = ctypes.CDLL(str(queue_library))
         lib.AvsgHixlOpen.argtypes = [c_char_p, POINTER(c_void_p)]
         lib.AvsgHixlClose.argtypes = [POINTER(c_void_p)]
-        lib.AvsgQueueBridge.argtypes = [POINTER(_BridgeCall)]
+        lib.AvsgQueueBridgeV2.argtypes = [POINTER(_BridgeCall)]
         lib.AvsgQueueBanksV2.argtypes = [c_void_p, c_void_p, POINTER(_Launch), POINTER(_Launch), POINTER(_CheckCall)]
-        lib.AvsgHixlOpen.restype = lib.AvsgQueueBridge.restype = lib.AvsgQueueBanksV2.restype = c_int32
+        lib.AvsgHixlOpen.restype = lib.AvsgQueueBridgeV2.restype = lib.AvsgQueueBanksV2.restype = c_int32
         lib.AvsgHixlClose.restype = None
         self.lib = lib
         self.handle = c_void_p()
         _check(lib.AvsgHixlOpen(bytes(Path(hixl_library)), byref(self.handle)), "HIXL open")
 
-    def bridge(self, *args):
+    def bridge(self, *args, scratch=None):
         tensors, sizes = args[:_BRIDGE_ARGS], args[_BRIDGE_ARGS:]
-        call = _BridgeCall(tuple(t.data_ptr() if t is not None else None for t in tensors), *sizes)
-        _check(self.lib.AvsgQueueBridge(byref(call)), "bridge enqueue")
+        call = _BridgeCall(tuple(t.data_ptr() if t is not None else None for t in (*tensors, scratch)), *sizes)
+        _check(self.lib.AvsgQueueBridgeV2(byref(call)), "bridge enqueue")
 
     def translate(self, buffers: ResidentBuffers, mapping, counts, regions):
         bridge = buffers.bridge
@@ -118,6 +124,15 @@ class QueuedResidentPool(ResidentPool):
 
     def _bridge(self, *args):
         self._queue.bridge(*args)
+
+    def _bind_rows(self, bridge):
+        if bridge.batch == 1:
+            return bridge, None
+        shape = (min(bridge.batch, _MAX_ROW_WRITERS), _ROW_WORDS)
+        scratch = torch.empty(shape, dtype=torch.int64, device=bridge.device)
+        if scratch.data_ptr() % (_ROW_WORDS * scratch.element_size()):
+            raise ValueError("row scratch must be cache-line aligned")
+        return replace(bridge, launch=partial(self._queue.bridge, scratch=scratch)), scratch
 
     def _translate(self, *args):
         self._queue.translate(*args)

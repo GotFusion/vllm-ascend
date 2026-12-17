@@ -34,9 +34,9 @@ bool Valid(const AvsgKidxLaunch& bank)
 }
 }  // namespace
 
-extern "C" int32_t AvsgQueueBridge(const AvsgBridgeCall* call)
+extern "C" int32_t AvsgQueueBridgeV2(const AvsgBridgeCall* call)
 {
-    if (!call) {
+    if (!call || !call->batch || (call->batch > 1 && !call->args[11])) {
         return AVSG_HIXL_INVALID;
     }
     return Enqueue("AvsgKidxBridge", [step = *call](void* stream) {
