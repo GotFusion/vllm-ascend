@@ -94,6 +94,7 @@ class Ticket:
 class _Slot:
     buffers: ResidentBuffers
     layout: tuple
+    stream_id: int | None
     ticket: Ticket | None = None
     inputs: tuple[torch.Tensor, ...] = ()
     started: bool = False
@@ -136,6 +137,9 @@ class ResidentPool:
     def binding(self) -> PoolBinding | None:
         return self._binding
 
+    def _current_stream(self):
+        return torch.npu.current_stream() if self._device.type == "npu" else None
+
     def reserve(self, key: Bucket) -> bool:
         """Allocate once per graph bucket, stream and lane, before any work is submitted."""
         if self._closing:
@@ -146,6 +150,11 @@ class ResidentPool:
             return False
         if key.layer not in self.binding.layers:
             raise ValueError("unregistered layer")
+        # Reading the raw ACL stream may drain the host queue. Bind it once,
+        # before the first allocation or upload, never during step submission.
+        stream = self._current_stream() if key.batch else None
+        if stream is not None and (stream.device != self._device or stream.npu_stream != key.stream):
+            raise ValueError("reserve on the bucket's device and stream")
         bridge = prepare_bridge(
             self._manifest,
             batch=key.batch,
@@ -170,7 +179,7 @@ class ResidentPool:
             torch.zeros_like(bridge.out.error),
         )
         buffers = ResidentBuffers(bridge, lengths, kv, rope, state)
-        slot = _Slot(buffers, buffers.layout())
+        slot = _Slot(buffers, buffers.layout(), stream.stream_id if stream is not None else None)
         self._register(buffers)
         self._slots[key] = slot
         return True
@@ -232,6 +241,10 @@ class ResidentPool:
         try:
             if type(mapped) is not bool:
                 raise ValueError("expected an explicit bridge path")
+            if slot.stream_id is not None:
+                stream = self._current_stream()
+                if stream is None or stream.device != self._device or stream.stream_id != slot.stream_id:
+                    raise RuntimeError("bridge submitted on a different device or stream")
             if buffers.layout() != slot.layout:
                 self._closing = True
                 raise RuntimeError("resident storage changed, rebuild the pool")

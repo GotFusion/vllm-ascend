@@ -5,6 +5,7 @@ import importlib.util
 import sys
 import weakref
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -226,6 +227,55 @@ def test_retirement(api, pool, key):
         acquire(api, pool, key, 3)
     with pytest.raises(ValueError, match="stale"):
         pool.release(first)
+
+
+@pytest.mark.parametrize("wrong_device", [False, True])
+def test_reject_wrong_stream_before_initialization(api, pool, key, wrong_device):
+    current = SimpleNamespace(
+        device=torch.device("meta" if wrong_device else "cpu"),
+        npu_stream=key.stream if wrong_device else key.stream + 1,
+    )
+    with (
+        patch.object(pool, "_current_stream", return_value=current),
+        patch.object(api[0], "prepare_bridge") as prepare,
+        pytest.raises(ValueError, match="device and stream"),
+    ):
+        pool.reserve(key)
+    prepare.assert_not_called()
+    assert pool.close()
+
+
+@pytest.mark.parametrize("wrong_device", [False, True])
+def test_reject_stream_switch_before_reset(api, pool, key, wrong_device):
+    owner = SimpleNamespace(device=torch.device("cpu"), npu_stream=key.stream, stream_id=7)
+    with patch.object(pool, "_current_stream", return_value=owner):
+        pool.reserve(key)
+        # Subsequent steps can read the logical id, but must not query the raw handle.
+        del owner.npu_stream
+        first = acquire(api, pool, key, 1)
+        buffers = pool.run_bridge(first, mapped=False, **harness.make_inputs())
+        finish(pool, first)
+        buffers.kv.cnt.fill_(1)
+        buffers.state.error.fill_(8)
+        ticket = acquire(api, pool, key, 2)
+        other = SimpleNamespace(
+            device=torch.device("meta") if wrong_device else owner.device,
+            stream_id=owner.stream_id if wrong_device else owner.stream_id + 1,
+        )
+        with (
+            patch.object(pool, "_current_stream", return_value=other),
+            pytest.raises(RuntimeError, match="device or stream"),
+        ):
+            pool.run_bridge(ticket, mapped=False, **harness.make_inputs())
+        assert buffers.kv.cnt.eq(1).all() and buffers.state.error == 8
+        with pytest.raises(RuntimeError, match="safe"):
+            pool.release(ticket)
+        pool.drained(ticket)
+        recovered = acquire(api, pool, key, 3)
+        pool.run_bridge(recovered, mapped=False, **harness.make_inputs())
+        assert not buffers.kv.cnt.any() and buffers.state.error == 0
+        finish(pool, recovered)
+    assert pool.close()
 
 
 def test_binding_and_context(api, pool, key):
