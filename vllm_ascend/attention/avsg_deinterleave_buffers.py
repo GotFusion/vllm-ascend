@@ -18,6 +18,7 @@ _MAX_POINTER = (1 << 64) - 1
 _UNWRITTEN_PEER = -2  # Distinct from a correctly translated invalid lane (-1).
 _CHECK_PARTS = 32
 _CHECK_WORDS = 8  # int64 words per AIV. Keep each writer on its own cache line.
+_VERDICT_LINES = 3  # phase, error and publish have independent reset-to-zero fields.
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,16 @@ class BatchState(NamedTuple):
         self.first_i.fill_(-1)
 
 
+def _checked_state(first_i: torch.Tensor) -> tuple[BatchState, torch.Tensor, torch.Tensor]:
+    # One fill covers the zero-valued verdict fields and all precheck writers.
+    # Keep each field on its own line and first_i separate for its -1 sentinel.
+    block = torch.zeros((_VERDICT_LINES + _CHECK_PARTS, _CHECK_WORDS), dtype=torch.int64, device=first_i.device)
+    if block.data_ptr() % (_CHECK_WORDS * block.element_size()):
+        raise ValueError("precheck storage must be cache-line aligned")
+    phase, error, publish = (row[:1] for row in block[:_VERDICT_LINES].view(torch.int32))
+    return BatchState(phase, error, first_i, publish), block[_VERDICT_LINES:], block
+
+
 class ResidentBuffers(NamedTuple):
     bridge: Q1Bridge
     lengths: torch.Tensor
@@ -65,11 +76,14 @@ class ResidentBuffers(NamedTuple):
     bases: torch.Tensor | None = None
     partials: torch.Tensor | None = None
     row_partials: torch.Tensor | None = None
+    reset_block: torch.Tensor | None = None
 
     def reset(self):
-        self.state.reset()
-        if self.partials is not None:
-            self.partials.zero_()  # A skipped shard cannot reuse an old successful result.
+        if self.reset_block is None:
+            self.state.reset()
+        else:
+            self.reset_block.zero_()  # A skipped shard must not reuse an old success.
+            self.state.first_i.fill_(-1)
         if self.row_partials is not None:
             self.row_partials.zero_()
         for bank in (self.kv, self.rope):
@@ -88,11 +102,13 @@ class ResidentBuffers(NamedTuple):
         for bank in (self.kv, self.rope):
             yield bank.aux
             yield bank.local
-        yield from self.state
+        if self.reset_block is None:
+            yield from self.state
+        else:
+            yield self.reset_block
+            yield self.state.first_i
         if self.bases is not None:
             yield self.bases
-        if self.partials is not None:
-            yield self.partials
         if self.row_partials is not None:
             yield self.row_partials
 
@@ -100,6 +116,8 @@ class ResidentBuffers(NamedTuple):
         # HIXL records contain raw pointers. Even a same-shaped Tensor.set_
         # would otherwise silently detach a view from the installed records.
         views = (*self.allocations(), *self.kv.tables, *self.rope.tables)
+        if self.reset_block is not None:
+            views += (self.state.phase, self.state.error, self.state.publish, self.partials)
         return tuple((t.data_ptr(), t.shape, t.stride(), t.dtype, t.device) for t in views)
 
 
@@ -199,25 +217,26 @@ class ResidentPool:
         lengths = torch.zeros_like(bridge.out.src_kidx)
         kv = self._metadata.build(pool, layer, "kv", key.stream, bridge, lengths)
         rope = self._metadata.build(pool, layer, "rope", key.stream, bridge, lengths)
-        state = BatchState(
-            torch.zeros_like(bridge.out.error),
-            torch.zeros_like(bridge.out.error),
-            torch.full_like(bridge.out.first_i, -1),
-            torch.zeros_like(bridge.out.error),
-        )
+        first_i = torch.full_like(bridge.out.first_i, -1)
         bases = None
         partials = None
-        if self._translate_and_check is not None:
+        reset_block = None
+        if self._translate_and_check is None:
+            state = BatchState(
+                torch.zeros_like(bridge.out.error),
+                torch.zeros_like(bridge.out.error),
+                first_i,
+                torch.zeros_like(bridge.out.error),
+            )
+        else:
             # Use the registration snapshot, independently of both HIXL tiling images.
             bases = torch.tensor(
                 [[t[name]["base"] + layer[f"{name}_offset"] for t in pool["targets"]] for name in ("kv", "rope")],
                 dtype=torch.int64,
                 device=self._device,
             )
-            partials = torch.empty((_CHECK_PARTS, _CHECK_WORDS), dtype=torch.int64, device=self._device)
-            if partials.data_ptr() % (_CHECK_WORDS * partials.element_size()):
-                raise ValueError("precheck storage must be cache-line aligned")
-        buffers = ResidentBuffers(bridge, lengths, kv, rope, state, bases, partials, row_partials)
+            state, partials, reset_block = _checked_state(first_i)
+        buffers = ResidentBuffers(bridge, lengths, kv, rope, state, bases, partials, row_partials, reset_block)
         slot = _Slot(buffers, buffers.layout(), stream.stream_id if stream is not None else None)
         self._register(buffers)
         self._slots[key] = slot

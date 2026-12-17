@@ -82,6 +82,18 @@ def pool(api, launch, fake_metadata):
     return api[0].ResidentPool(read_manifest(), device="cpu", context=CONTEXT, launch=launch, metadata_library=None)
 
 
+@pytest.fixture
+def checked_pool(api, launch, fake_metadata):
+    return api[0].ResidentPool(
+        read_manifest(),
+        device="cpu",
+        context=CONTEXT,
+        launch=launch,
+        metadata_library=None,
+        translate_and_check=lambda *_: None,
+    )
+
+
 def test_disabled_or_empty(api, key):
     with patch.object(api[0], "KidxMetadata") as loader, patch.object(torch, "empty") as allocate:
         for manifest, batch in (({}, 2), (read_manifest(), 0)):
@@ -100,6 +112,7 @@ def test_final_consumer_before_reuse(api, pool, key, first):
         pool.complete(ticket, first)
     slot = pool.run_bridge(ticket, mapped=False, **harness.make_inputs())
     layout = slot.layout()
+    assert slot.reset_block is None
     assert slot.bridge.padded == 4160
     assert slot.bridge.out.src_kidx[0] == 641 and slot.bridge.out.src_kidx[harness.K] == 0
     for bank in (slot.kv, slot.rope):
@@ -319,7 +332,10 @@ def test_invalid_key(key, change):
 
 
 @pytest.mark.parametrize("other_lane", [False, True])
-def test_no_input_alias_before_reset(api, pool, key, other_lane):
+@pytest.mark.parametrize("padding", [False, True])
+def test_no_input_alias_before_reset(api, pool, checked_pool, key, other_lane, padding):
+    if padding:
+        pool = checked_pool
     pool.reserve(key)
     first = acquire(api, pool, key, 1)
     buffers = pool.run_bridge(first, mapped=False, **harness.make_inputs())
@@ -332,25 +348,43 @@ def test_no_input_alias_before_reset(api, pool, key, other_lane):
         target = key
     second = acquire(api, pool, target, 2)
     args = harness.make_inputs()
-    args["counts"] = buffers.kv.cnt.view(torch.int32)[:2].view(2, 1)
+    if padding:
+        # Separate storage covering only padding, so overlap with the live views cannot catch it.
+        block = buffers.reset_block
+        block.fill_(17)
+        args["counts"] = torch.frombuffer(block.numpy(), dtype=torch.int32, offset=4, count=2).view(2, 1)
+    else:
+        args["counts"] = buffers.kv.cnt.view(torch.int32)[:2].view(2, 1)
     with pytest.raises(ValueError, match="aliases"):
         pool.run_bridge(second, mapped=False, **args)
     assert buffers.kv.cnt.eq(1).all()
+    if padding:
+        assert block.eq(17).all()
     pool.drained(second)
     if other_lane:
         finish(pool, first)
     assert pool.close()
 
 
-def test_changed_address_retires_pool(api, pool, key):
+@pytest.mark.parametrize("field", ["src_kidx", "phase", "error", "publish", "partials"])
+def test_changed_address_retires_pool(api, pool, checked_pool, key, field):
+    if field != "src_kidx":
+        pool = checked_pool
     pool.reserve(key)
     first = acquire(api, pool, key, 1)
     buffers = pool.run_bridge(first, mapped=False, **harness.make_inputs())
     finish(pool, first)
-    buffers.bridge.out.src_kidx.set_(torch.empty_like(buffers.bridge.out.src_kidx))
+    if field == "src_kidx":
+        view = buffers.bridge.out.src_kidx
+    else:
+        buffers.reset_block.fill_(17)
+        view = buffers.partials if field == "partials" else getattr(buffers.state, field)
+    view.set_(torch.empty_like(view))
     second = acquire(api, pool, key, 2)
     with pytest.raises(RuntimeError, match="storage changed"):
         pool.run_bridge(second, mapped=False, **harness.make_inputs())
+    if field != "src_kidx":
+        assert buffers.reset_block.eq(17).all()
     pool.drained(second)
     with pytest.raises(RuntimeError, match="retiring"):
         pool.reserve(key)
@@ -404,7 +438,10 @@ def test_inputs_survive_until_release_or_drain(api, pool, key, mapped, failure):
     assert pool.close()
 
 
-def test_shutdown_releases_allocations_only_after_drain(api, pool, key):
+@pytest.mark.parametrize("checked", [False, True])
+def test_shutdown_releases_allocations_only_after_drain(api, pool, checked_pool, key, checked):
+    if checked:
+        pool = checked_pool
     pool.reserve(key)
     ticket = acquire(api, pool, key, 1)
     buffers = pool.run_bridge(ticket, mapped=False, **harness.make_inputs())
@@ -429,12 +466,20 @@ def test_dual_bank_launcher_reuse_and_partial_failure(api, fake_metadata, key, l
 
     def translate(buffers, mapping, counts, regions):
         assert buffers.bases.dtype == torch.int64 and buffers.bases.tolist() == expected
-        assert buffers.partials.shape == (32, 8) and not buffers.partials.any()
-        buffers.partials.fill_(-1)
+        block, state = buffers.reset_block, buffers.state
+        assert block.shape == (35, 8) and block.dtype == torch.int64 and block.data_ptr() % 64 == 0
+        owners = [t for t in buffers.allocations() if t.untyped_storage() == block.untyped_storage()]
+        assert len(owners) == 1 and owners[0] is block
+        for i, field in enumerate((state.phase, state.error, state.publish)):
+            assert field.dtype == torch.int32 and field.data_ptr() == block[i].data_ptr()
+        assert buffers.partials.shape == (32, 8) and buffers.partials.data_ptr() == block[3].data_ptr()
+        assert not block.any() and state.first_i == -1
         assert mapping is inputs["mapping"] and counts is inputs["counts"] and regions is ticket.step.hot_regions
         assert not buffers.state.publish and buffers.bridge.out.src_kidx.eq(-1).all()
         for bank in (buffers.kv, buffers.rope):
             assert bank.dev.eq(-2).all() and bank.cnt.eq(0).all()
+        block.fill_(-1)
+        state.first_i.fill_(77)
         submitted.append(buffers.bases.data_ptr())
         buffers.kv.dev.fill_(-1)
         if len(submitted) == 2:
