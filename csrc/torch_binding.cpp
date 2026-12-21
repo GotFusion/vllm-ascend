@@ -50,6 +50,7 @@
 #include "attention/fused_scatter_copy_sparse_flash_attention/fused_scatter_copy_sparse_flash_attention_torch_adpt.h"
 #include "attention/fused_quant_lightning_indexer_manage/fused_quant_lightning_indexer_manage_torch_adpt.h"
 #include "attention/fused_quant_lightning_indexer_avsg_match/fused_quant_lightning_indexer_avsg_match_torch_adpt.h"
+#include "attention/avsg_match/avsg_match_torch_adpt.h"
 #include "attention/indexer_region_score/indexer_region_score_torch_adpt.h"
 #include "moe/causal_conv1d_v310/causal_conv1d_310_torch_adpt.h"
 #include "attention/attn_res_fwd/attn_res_fwd_torch_adpt.h"
@@ -2974,6 +2975,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
              &vllm_ascend::avsg::fused_quant_lightning_indexer_avsg_match);
     ops.impl("npu_fused_quant_lightning_indexer_avsg_match", torch::kMeta,
              &vllm_ascend::avsg::prepare_avsg_match_outputs);
+
+    ops.def("npu_avsg_match(Tensor(a!) selection_kv_block_table, Tensor(b!) selection_kv_block_status, "
+            "Tensor(c!) selection_topk_indices, Tensor full_kv_block_table, Tensor full_kv_actual_seq, "
+            "Tensor full_q_actual_seq, int selection_topk_block_size=64, int kv_block_size=128) -> (Tensor, Tensor, Tensor)");
+    ops.impl("npu_avsg_match", torch::kPrivateUse1, &vllm_ascend::avsg::npu_avsg_match);
+    ops.impl("npu_avsg_match", torch::kMeta, &vllm_ascend::avsg::prepare_standalone_avsg_match_outputs);
 
     ops.def("hisparse_resolve_residency(Tensor logical, Tensor hot_table, Tensor? requests, Tensor? states, Tensor? source, "
             "Tensor? resident, Tensor? valid_rows, Tensor(a!) dgi, Tensor(a!) lru, Tensor(a!) output, "
