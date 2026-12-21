@@ -150,6 +150,7 @@ struct ConstInfo {
     uint64_t kSeqSize = 0ULL;         // kv最大S长度
     uint64_t qSeqSize = 1ULL;         // q最大S长度
     uint32_t kCacheBlockSize = 0;     // PA场景的block size
+    uint32_t kCacheBlockShift = 0;    // log2(kCacheBlockSize) for power-of-2 PA indexing
     uint32_t maxBlockNumPerBatch = 0; // PA场景的最大单batch block number
     LI_LAYOUT outputLayout;           // 输出的格式
     bool attenMaskFlag = false;
@@ -186,6 +187,7 @@ struct ConstInfo {
     // 小 Q (max_seqlen_q 0..4) 且总 S2 块数足够大时启用 256-token L1 路径;
     // 小 batch 下 128 路径的标量/同步开销更低 (2026-10-28 msprof A/B)。
     bool useS2Block256 = false;
+    bool useS2Block512 = false;
 };
 
 struct LdSplitCoreInfo {

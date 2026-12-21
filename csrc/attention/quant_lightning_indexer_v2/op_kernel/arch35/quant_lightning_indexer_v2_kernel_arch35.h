@@ -124,6 +124,7 @@ protected:
     bool hasSequsedK = false;
     bool hasCmpResidualK = false;
     bool hasCausalGlobalLen = false;
+    bool hasAnyLdReduction = true;
     // ================================Global Buffer区=================================
     GlobalTensor<Q_T> queryGm;
     GlobalTensor<K_T> keyGm;
@@ -165,6 +166,7 @@ protected:
     // ================================Split Core================================
     __aicore__ inline void SplitCoreByAICPU(uint32_t cubeCoreIdx, uint32_t vecCoreIdx,
                                             GlobalTensor<uint32_t> &metadataGm);
+    __aicore__ inline bool ShouldDisableKeyL2();
     __aicore__ inline uint32_t GetS2BaseBlockNumOnMask(uint32_t s1gIdx, uint32_t actS1Size, uint32_t actS2SizeOrig,
                                                        uint32_t causalGlobalLen);
     // ================================Process functions================================
@@ -203,6 +205,15 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::InitTilingData(const QLIV2TilingDat
     constInfo.qSeqSize = tilingData->s1Size;
     constInfo.attenMaskFlag = (tilingData->sparseMode == 3);
     constInfo.kCacheBlockSize = tilingData->blockSize;
+    uint32_t blockShift = 0U;
+    if (constInfo.kCacheBlockSize > 0U && (constInfo.kCacheBlockSize & (constInfo.kCacheBlockSize - 1U)) == 0U) {
+        uint32_t tmpBlock = constInfo.kCacheBlockSize;
+        while (tmpBlock > 1U) {
+            tmpBlock >>= 1U;
+            ++blockShift;
+        }
+    }
+    constInfo.kCacheBlockShift = blockShift;
     constInfo.maxBlockNumPerBatch = tilingData->maxBlockNumPerBatch;
     constInfo.sparseCount = tilingData->sparseCount;
     constInfo.cmpRatio = tilingData->cmpRatio;
@@ -253,6 +264,8 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::InitTilingData(const QLIV2TilingDat
                               constInfo.s2BaseSize);
     constInfo.useS2Block256 = (constInfo.maxSeqlenQ >= 0 && constInfo.maxSeqlenQ <= 4) &&
                               (totalS2Blocks >= 3000ULL);
+    constInfo.useS2Block512 = PAGE_ATTENTION && (sizeof(K_T) == 1) &&
+                              (constInfo.maxSeqlenQ >= 0 && constInfo.maxSeqlenQ <= 4);
 }
 
 template <typename QLIV2T>
@@ -476,6 +489,16 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::SplitCoreByAICPU(uint32_t cubeCoreI
         GetAttrAbsIndex(cubeCoreIdx, QLI_V2_FIRST_QLD_V2_DATA_WORKSPACE_IDX_INDEX, false); // LD 第一个workspace的索引
     ldInfo.saveWorkSpaceIdx = metadataGm.GetValue(ldFirstWorkSpaceIndex);
     if ASCEND_IS_AIV {
+        const uint32_t maxAiv = (usedCoreNum * 2U > AIV_CORE_MAX_NUM) ? AIV_CORE_MAX_NUM : (usedCoreNum * 2U);
+        bool anyReduction = false;
+        for (uint32_t aiv = 0U; aiv < maxAiv; ++aiv) {
+            if (metadataGm.GetValue(GetAttrAbsIndex(aiv, QLD_V2_CORE_ENABLE_INDEX, true)) != 0U) {
+                anyReduction = true;
+                break;
+            }
+        }
+        hasAnyLdReduction = anyReduction;
+
         uint32_t ldCoreEnableIndex = GetAttrAbsIndex(vecCoreIdx, QLD_V2_CORE_ENABLE_INDEX, true);
         ldInfo.isLdCoreEnable = metadataGm.GetValue(ldCoreEnableIndex);
 
@@ -537,6 +560,57 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::DealActSeqLenIsZero(uint32_t bIdx, 
             }
         }
     }
+}
+
+template <typename QLIV2T>
+__aicore__ inline bool QLIV2Preload<QLIV2T>::ShouldDisableKeyL2()
+{
+    if constexpr (!PAGE_ATTENTION) {
+        return false;
+    }
+    if constexpr (IS_MX) {
+        if (constInfo.maxSeqlenQ >= 0) {
+            return static_cast<uint32_t>(constInfo.maxSeqlenQ) <= constInfo.s1BaseSize;
+        }
+        if (constInfo.batchSize == 0ULL || constInfo.batchSize > 128ULL) {
+            return false;
+        }
+        for (uint32_t b = 0U; b < constInfo.batchSize; ++b) {
+            uint32_t actS1 = GetActualSeqLen(b, constInfo.actualLenQDims, constInfo.isAccumSeqS1, cuSeqlensQGm,
+                                             sequsedQGm, constInfo.qSeqSize);
+            if (actS1 > constInfo.s1BaseSize) {
+                return false;
+            }
+        }
+        return true;
+    }
+    constexpr uint32_t profiledKeys = 64U * 1024U;
+    constexpr uint32_t profiledPageSize = 128U;
+    constexpr uint32_t keyFeatures = 128U;
+    if (constInfo.quantMode != 1U || (constInfo.batchSize != 16ULL && constInfo.batchSize != 32ULL) ||
+        constInfo.sparseCount != 2048ULL || constInfo.cmpRatio != 1U || constInfo.gSize != 32ULL ||
+        constInfo.kCacheBlockSize != profiledPageSize ||
+        constInfo.keyStride0 != profiledPageSize * keyFeatures ||
+        constInfo.keyDequantScaleStride0 != profiledPageSize) {
+        return false;
+    }
+    uint32_t firstRows = 0U;
+    for (uint32_t b = 0U; b < constInfo.batchSize; ++b) {
+        uint32_t actS1 = 0U, actS2 = 0U, actS2Orig = 0U;
+        GetS1S2ActualSeqLen(b, actS1, actS2, actS2Orig);
+        if (b == 0U) {
+            firstRows = actS1;
+            if (firstRows != 1U && firstRows != 4U) {
+                return false;
+            }
+        } else if (actS1 != firstRows) {
+            return false;
+        }
+        if (actS2 != profiledKeys) {
+            return false;
+        }
+    }
+    return true;
 }
 
 template <typename QLIV2T>
@@ -609,6 +683,9 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::Init(
             blockTableGm.SetGlobalBuffer((__gm__ int32_t*)blockTable);
         }
         keyGm.SetGlobalBuffer((__gm__ K_T*)key);
+        if (ShouldDisableKeyL2()) {
+            keyGm.SetL2CacheHint(CacheMode::CACHE_MODE_DISABLE);
+        }
         if constexpr (IS_MX) {
             mxQueryScaleGmBf16.SetGlobalBuffer((__gm__ bfloat16_t*)queryScale);
             mxKeyScaleGmBf16.SetGlobalBuffer((__gm__ bfloat16_t*)keyScale);
@@ -919,6 +996,9 @@ template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessDecode()
 {
     if ASCEND_IS_AIV {
+        if (!hasAnyLdReduction) {
+            return;
+        }
         vectorService.InitLDBuffers(pipe, ldInfo);
         ICachePreLoad(LD_PREFETCH_LEN);
         SyncAll();
