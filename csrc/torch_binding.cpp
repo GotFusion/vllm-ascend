@@ -44,6 +44,7 @@
 #include "attention/sparse_flash_mla/sparse_flash_mla_torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
+#include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_inputs.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
 #include "attention/fused_lightning_indexer_manage/fused_lightning_indexer_manage_torch_adpt.h"
@@ -1417,15 +1418,17 @@ std::tuple<at::Tensor, at::Tensor> npu_quant_lightning_indexer_v2_compat_npu(
     at::Tensor candidate_block_length_out = at::empty({0}, query.options().dtype(at::kInt));
     char *query_layout_ptr = query_layout_str.data();
     char *key_layout_ptr = key_layout_str.data();
-    int64_t key_stride0 = key.stride(0);
     int64_t key_scale_stride0 = key_dequant_scale.stride(0);
-
-    EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2, query, key, weights, query_dequant_scale, key_dequant_scale,
-        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, block_table, output_idx_offset,
-        metadata, no_candidate_input, no_candidate_input, causal_seqlens_kv_global, topk, quant_mode,
-        max_seqlen_q, query_layout_ptr, key_layout_ptr, mask_mode, cmp_ratio, return_value, candidate_mode,
-        candidate_topk_blocks, candidate_block_size, key_stride0, key_scale_stride0, enable_dcp, cp_world, cp_rank,
-        cp_interleave, sparse_indices_out, sparse_values_out, candidate_topk_index_out, candidate_block_length_out);
+    auto launch = [&](const auto &q, const auto &k, int64_t key_stride0) {
+        EXEC_NPU_CMD(aclnnVllmAscendQuantLightningIndexerV2, q, k, weights, query_dequant_scale, key_dequant_scale,
+                     cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, block_table, output_idx_offset,
+                     metadata, no_candidate_input, no_candidate_input, causal_seqlens_kv_global, topk, quant_mode,
+                     max_seqlen_q, query_layout_ptr, key_layout_ptr, mask_mode, cmp_ratio, return_value, candidate_mode,
+                     candidate_topk_blocks, candidate_block_size, key_stride0, key_scale_stride0, enable_dcp, cp_world,
+                     cp_rank, cp_interleave, sparse_indices_out, sparse_values_out, candidate_topk_index_out,
+                     candidate_block_length_out);
+    };
+    qli_v2::LaunchWithQk(query, key, quant_mode, launch);
 
     return {sparse_indices_out, sparse_values_out};
 }

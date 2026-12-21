@@ -16,7 +16,7 @@ def prepare_outputs(tmp_path_factory):
     source = build / "meta.cpp"
     source.write_text(
         '#include "avsg_match_outputs.h"\n'
-        '#include "avsg_acl_tensor_wrapper.h"\n'
+        '#include "../quant_lightning_indexer_v2/quant_lightning_indexer_v2_inputs.h"\n'
         "#include <torch/library.h>\n"
         "auto ub_budget(int64_t usable, int64_t pages, int64_t capacity, int64_t q, int64_t mode) {\n"
         "    auto budget = avsg_match::ModeUbBudget(usable, pages, capacity, q, mode);\n"
@@ -28,7 +28,19 @@ def prepare_outputs(tmp_path_factory):
         "    return std::make_tuple(std::vector<int64_t>(v.sizes.begin(), v.sizes.end()),\n"
         "        std::vector<int64_t>(v.strides.begin(), v.strides.end()), v.offset, v.storageElements);\n"
         "}\n"
+        "auto qli_inputs(const at::Tensor& q, const at::Tensor& k, int64_t mode) {\n"
+        "    std::vector<int64_t> layout;\n"
+        "    vllm_ascend::qli_v2::LaunchWithQk(q, k, mode, [&](const auto& query, const auto& key, int64_t stride) {\n"
+        "        if constexpr (std::is_same_v<std::decay_t<decltype(key)>, at::Tensor>) {\n"
+        "            layout = {query.size(-1), key.size(-1), stride, key.storage_offset()};\n"
+        "        } else {\n"
+        "            layout = {query.sizes.back(), key.sizes.back(), stride, key.offset};\n"
+        "        }\n"
+        "    });\n"
+        "    return layout;\n"
+        "}\n"
         "TORCH_LIBRARY(avsg_meta_ut, m) {\n"
+        '    m.def("qli_inputs", &qli_inputs);\n'
         '    m.def("ub_budget", &ub_budget);\n'
         '    m.def("packed_layout", &packed_layout);\n'
         "    m.def(vllm_ascend::avsg::kFusedQuantIndexerMatchSchema, &vllm_ascend::avsg::prepare_avsg_match_outputs);\n"
@@ -309,6 +321,25 @@ def test_mx_input_dtype(prepare_outputs, mode, dtype, error):
     inputs[0] = inputs[0].to(dtype)
     with pytest.raises(RuntimeError, match=error):
         prepare_outputs(*inputs, mode)
+
+
+@pytest.mark.parametrize(
+    ("mode", "dtype"),
+    [(1, torch.float8_e4m3fn), (3, torch.float8_e4m3fn), (5, torch.uint8), (5, torch.float4_e2m1fn_x2)],
+)
+@pytest.mark.parametrize("page_step", [1, 2])
+def test_standalone_qli_logical_stride(prepare_outputs, mode, dtype, page_step):
+    width = 64 if mode == 5 else 128
+    q = torch.empty((1, 32, width), dtype=dtype)
+    k = torch.empty((7, 128, 1, width), dtype=dtype)[1::page_step]
+    assert torch.ops.avsg_meta_ut.qli_inputs(q, k, mode) == [128, 128, page_step * 128 * 128, 128 * 128]
+
+
+def test_standalone_qli_rejects_nonpacked_mxfp4(prepare_outputs):
+    q = torch.empty((1, 32, 64), dtype=torch.uint8)
+    k = torch.empty((7, 128, 1, 64), dtype=torch.float8_e4m3fn)
+    with pytest.raises(RuntimeError, match="MXFP4"):
+        torch.ops.avsg_meta_ut.qli_inputs(q, k, 5)
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float4_e2m1fn_x2])

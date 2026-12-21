@@ -124,7 +124,6 @@ protected:
     bool hasSequsedK = false;
     bool hasCmpResidualK = false;
     bool hasCausalGlobalLen = false;
-    bool hasAnyLdReduction = true;
     // ================================Global Buffer区=================================
     GlobalTensor<Q_T> queryGm;
     GlobalTensor<K_T> keyGm;
@@ -150,7 +149,6 @@ protected:
     // aic、aiv核信息
     uint32_t tmpBlockIdx = 0U;
     uint32_t aiCoreIdx = 0U;
-    uint32_t usedCoreNum = 0U;
 
     QLIV2Common::ConstInfo constInfo{};
     TempLoopInfo tempLoopInfo{};
@@ -198,7 +196,6 @@ protected:
 template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::InitTilingData(const QLIV2TilingData *__restrict tilingData)
 {
-    usedCoreNum = tilingData->usedCoreNum;
     constInfo.batchSize = tilingData->bSize;
     constInfo.qHeadNum = constInfo.gSize = tilingData->gSize;
     constInfo.kSeqSize = tilingData->s2Size;
@@ -489,16 +486,6 @@ __aicore__ inline void QLIV2Preload<QLIV2T>::SplitCoreByAICPU(uint32_t cubeCoreI
         GetAttrAbsIndex(cubeCoreIdx, QLI_V2_FIRST_QLD_V2_DATA_WORKSPACE_IDX_INDEX, false); // LD 第一个workspace的索引
     ldInfo.saveWorkSpaceIdx = metadataGm.GetValue(ldFirstWorkSpaceIndex);
     if ASCEND_IS_AIV {
-        const uint32_t maxAiv = (usedCoreNum * 2U > AIV_CORE_MAX_NUM) ? AIV_CORE_MAX_NUM : (usedCoreNum * 2U);
-        bool anyReduction = false;
-        for (uint32_t aiv = 0U; aiv < maxAiv; ++aiv) {
-            if (metadataGm.GetValue(GetAttrAbsIndex(aiv, QLD_V2_CORE_ENABLE_INDEX, true)) != 0U) {
-                anyReduction = true;
-                break;
-            }
-        }
-        hasAnyLdReduction = anyReduction;
-
         uint32_t ldCoreEnableIndex = GetAttrAbsIndex(vecCoreIdx, QLD_V2_CORE_ENABLE_INDEX, true);
         ldInfo.isLdCoreEnable = metadataGm.GetValue(ldCoreEnableIndex);
 
@@ -996,7 +983,9 @@ template <typename QLIV2T>
 __aicore__ inline void QLIV2Preload<QLIV2T>::ProcessDecode()
 {
     if ASCEND_IS_AIV {
-        if (!hasAnyLdReduction) {
+        // GenMetadata assigns LD to AIVs [0, fdUsedVecNum). All AIVs, including
+        // idle LI cores, must take the same branch before the global barrier.
+        if (metadataGm.GetValue(GetAttrAbsIndex(0, QLD_V2_CORE_ENABLE_INDEX, true)) == 0U) {
             return;
         }
         vectorService.InitLDBuffers(pipe, ldInfo);

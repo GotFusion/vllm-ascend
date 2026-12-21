@@ -1735,6 +1735,11 @@ ge::graphStatus QLIV2InfoParser::CheckKeyContiguous() const
         // A11 校验: 显式属性 stride0 不得小于紧凑值 (0 轴只允许 padding 型非连续)
         if (opParamInfo_.keyStride0Attr != nullptr && *opParamInfo_.keyStride0Attr > 0) {
             uint64_t compactKey0 = static_cast<uint64_t>(blockSize_) * n2Size_ * headDim_;
+            OP_CHECK_IF(*opParamInfo_.quantMode == QUANT_MODE_MXFP4 &&
+                            *opParamInfo_.keyStride0Attr % MXFP4_PACK_NUM != 0,
+                        OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
+                            opName_, "key_stride0", "MXFP4 pages must start on a byte boundary"),
+                        return ge::GRAPH_FAILED);
             OP_CHECK_IF(static_cast<uint64_t>(*opParamInfo_.keyStride0Attr) < compactKey0,
                         OP_LOGE_FOR_INVALID_ARGUMENT_WITH_REASON(
                             opName_, "key_stride0",
@@ -1818,19 +1823,15 @@ void QLIV2InfoParser::GenerateInfo(QLIV2TilingInfo &QLIV2Info)
 
     QLIV2Info.keyStridesVec = keyStridesVec_;
     QLIV2Info.keyDequantScaleStridesVec = keyDequantScaleStridesVec_;
+    // TensorV2 and the ACLNN stride attribute both count logical elements.
+    // Cube addresses MXFP4 keys in packed bytes, including padding between pages.
+    uint32_t keyStride0 = 0;
     if (!keyStridesVec_.empty()) {
-        uint32_t keyStride0 = static_cast<uint32_t>(keyStridesVec_[0]);
-        if (*opParamInfo_.quantMode == QUANT_MODE_MXFP4) {
-            // FP4 shape stride以逻辑元素计数，kernel侧以打包后的uint8为寻址单位。
-            keyStride0 /= MXFP4_PACK_NUM;
-        }
-        QLIV2Info.keyStride0 = keyStride0;
+        keyStride0 = static_cast<uint32_t>(keyStridesVec_[0]);
     } else if (opParamInfo_.keyStride0Attr != nullptr && *opParamInfo_.keyStride0Attr > 0) {
-        // A11: aclnn 动态调用下 GetDynamicInputStride 恒空, 由显式属性兜底 (csrc 自动取 tensor.stride(0) 传入)
-        QLIV2Info.keyStride0 = static_cast<uint32_t>(*opParamInfo_.keyStride0Attr);
-    } else {
-        QLIV2Info.keyStride0 = 0; // 紧凑存储
+        keyStride0 = static_cast<uint32_t>(*opParamInfo_.keyStride0Attr);
     }
+    QLIV2Info.keyStride0 = *opParamInfo_.quantMode == QUANT_MODE_MXFP4 ? keyStride0 / MXFP4_PACK_NUM : keyStride0;
     if (!keyDequantScaleStridesVec_.empty()) {
         QLIV2Info.keyDequantScaleStride0 = static_cast<uint32_t>(keyDequantScaleStridesVec_[0]);
     } else if (opParamInfo_.keyDequantScaleStride0Attr != nullptr &&
