@@ -79,14 +79,13 @@ private:
 
     int64_t coreNum_ = 0;
     int64_t ubSize_ = 0;
-    int64_t ubBlockSize_ = 0;
 
     int64_t t_ = 0;
     int64_t batchSize_ = 0;
     int64_t headnum_ = 0;
     int64_t topk_ = 0;
     int64_t stateSize_ = 0;
-    int64_t selKvBlockTableRow_ = 0;
+    int64_t availableBatchRows_ = 0;
 
     gert::TilingContext *context_ = nullptr;
     uint64_t tilingKey_{0};

@@ -10,7 +10,9 @@
  * \brief
  */
 
+#include <algorithm>
 #include "avsg_match_tiling.h"
+#include "avsg_match_ub.h"
 
 namespace optiling {
 
@@ -36,12 +38,6 @@ static inline T CeilDiv(T num, T rnd)
     return (((rnd) == 0) ? 0 : (((num) + (rnd)-1) / (rnd)));
 }
 
-template <typename T>
-static inline T CeilAlign(T num, T rnd)
-{
-    return (((rnd) == 0) ? 0 : (((num) + (rnd)-1) / (rnd)) * (rnd));
-}
-
 ge::graphStatus AvsgMatchTiling::GetPlatformInfo()
 {
     auto platformInfo = context_->GetPlatformInfo();
@@ -59,8 +55,6 @@ ge::graphStatus AvsgMatchTiling::GetPlatformInfo()
     OPS_ERR_IF(
         ubSize_ <= 0, OPS_LOG_E(context_->GetNodeName(), "ubSize must be greater than 0."),
         return ge::GRAPH_FAILED);
-
-    ubBlockSize_ = 32; // UB allocation alignment in bytes.
 
     return ge::GRAPH_SUCCESS;
 }
@@ -103,7 +97,6 @@ ge::graphStatus AvsgMatchTiling::GetSelBlockTable()
         OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_table dim:%lu should be 2.", dimsN),
         return ge::GRAPH_FAILED);
     tilingData_.set_selMaxBlockNum(selKvBlkTInShape.GetDim(1));
-    selKvBlockTableRow_ = selKvBlkTInShape.GetDim(0);
 
     // selection_kv_block_status: [batchsize, statesize * 2], two int32 words per entry.
     auto selKvBlkStIn = context_->GetRequiredInputShape(SEL_KV_BLOCK_STAT_IDX);
@@ -114,15 +107,18 @@ ge::graphStatus AvsgMatchTiling::GetSelBlockTable()
     OPS_ERR_IF((dimsN != CONST2),
         OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_status dim:%lu should be 2.", dimsN),
         return ge::GRAPH_FAILED);
-    stateSize_ = selKvBlkStShape.GetDim(CONST1) / CONST2;
+    availableBatchRows_ = std::min(selKvBlkTInShape.GetDim(0), selKvBlkStShape.GetDim(0));
+    const int64_t statusWords = selKvBlkStShape.GetDim(CONST1);
+    OPS_ERR_IF(statusWords <= 0 || statusWords > INT32_MAX || statusWords % CONST2 != 0,
+        OPS_LOG_E(context_->GetNodeName(), "status must contain pairs of int32 words."), return ge::GRAPH_FAILED);
+    stateSize_ = statusWords / CONST2;
     // Hash slot extraction and 64-lane SIMD vector scans require power-of-two statesize >= 64.
     OPS_ERR_IF(stateSize_ < MIN_STATE_SIZE || (stateSize_ & (stateSize_ - 1)) != 0,
         OPS_LOG_E(context_->GetNodeName(), "statesize:%ld must be a power of two >= %ld.",
             stateSize_, MIN_STATE_SIZE),
         return ge::GRAPH_FAILED);
-    OPS_ERR_IF((stateSize_ != tilingData_.get_selKvBlockSize() * selKvBlkTInShape.GetDim(1)),
-        OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_status last dim:%ld should be %ld.",
-            stateSize_, tilingData_.get_selKvBlockSize() * selKvBlkTInShape.GetDim(1)),
+    OPS_ERR_IF(stateSize_ % kvBlockSize_ != 0 || stateSize_ / kvBlockSize_ != selKvBlkTInShape.GetDim(1),
+        OPS_LOG_E(context_->GetNodeName(), "status capacity does not match the hot page table."),
         return ge::GRAPH_FAILED);
     return ge::GRAPH_SUCCESS;
 }
@@ -139,7 +135,11 @@ ge::graphStatus AvsgMatchTiling::GetTopkIndices()
         OPS_LOG_E(context_->GetNodeName(), "selection_topk_indices dim:%lu should be 3 or 4.", dimsN),
         return ge::GRAPH_FAILED);
     if (dimsN == CONST4) {
-        t_ = selTopKInShape.GetDim(0) * selTopKInShape.GetDim(CONST1);
+        const int64_t batch = selTopKInShape.GetDim(0);
+        const int64_t queries = selTopKInShape.GetDim(CONST1);
+        OPS_ERR_IF(batch < 0 || queries < 0 || (batch != 0 && queries > INT32_MAX / batch),
+            OPS_LOG_E(context_->GetNodeName(), "Invalid BSND row count."), return ge::GRAPH_FAILED);
+        t_ = batch * queries;
         headnum_ = selTopKInShape.GetDim(CONST2);
         topk_ = selTopKInShape.GetDim(CONST3);
     } else {
@@ -178,13 +178,12 @@ ge::graphStatus AvsgMatchTiling::CheckSelInfo()
     OPS_ERR_IF((fulKvSeqInShape.GetDim(0) != batchSize_),
         OPS_LOG_E(context_->GetNodeName(), "full_kv_actual_seq dim0:%ld should == full_q_actual_seq dim0:%ld.",
             fulKvSeqInShape.GetDim(0), batchSize_), return ge::GRAPH_FAILED);
-    OPS_ERR_IF((t_ < batchSize_),
-        OPS_LOG_E(context_->GetNodeName(), "t_:%ld should >= batchSize_:%ld.", t_, batchSize_),
+    OPS_ERR_IF(batchSize_ < 0 || t_ < batchSize_ || t_ > INT32_MAX,
+        OPS_LOG_E(context_->GetNodeName(), "Expected 0 <= batch <= rows <= INT32_MAX."),
         return ge::GRAPH_FAILED);
-    // selection_kv_block_table dim0 must >= batchSize_
-    OPS_ERR_IF((selKvBlockTableRow_ < batchSize_),
-        OPS_LOG_E(context_->GetNodeName(), "selection_kv_block_table dim0:%ld need >= BatchSize:%ld.",
-            selKvBlockTableRow_, batchSize_), return ge::GRAPH_FAILED);
+    OPS_ERR_IF(availableBatchRows_ < batchSize_,
+        OPS_LOG_E(context_->GetNodeName(), "Both hot table and status need at least %ld rows.", batchSize_),
+        return ge::GRAPH_FAILED);
     // s_maxblocknum >= ceil(topk * selection_topk_block_size / kv_block_size)
     int64_t minBlockNum = (topk_ * selTopKBlockSize_ + tilingData_.get_selKvBlockSize() - 1) /
         tilingData_.get_selKvBlockSize();
@@ -213,7 +212,7 @@ ge::graphStatus AvsgMatchTiling::GetFullKvBlkTable()
     // The packed cache word reserves tokenId 0xFFFFFF for the invalid sentinel.
     // Validate the addressable token range on host, before any device packing.
     constexpr int64_t MAX_TOKEN_COUNT = 0x00FFFFFF;
-    OPS_ERR_IF(fulKvBlkTInShape.GetDim(1) > MAX_TOKEN_COUNT / kvBlockSize_,
+    OPS_ERR_IF(fulKvBlkTInShape.GetDim(1) < 0 || fulKvBlkTInShape.GetDim(1) > MAX_TOKEN_COUNT / kvBlockSize_,
         OPS_LOG_E(context_->GetNodeName(), "full KV capacity exceeds the packed 24-bit token range."),
         return ge::GRAPH_FAILED);
     tilingData_.set_fullMaxBlockNum(fulKvBlkTInShape.GetDim(1));
@@ -258,10 +257,10 @@ ge::graphStatus AvsgMatchTiling::GetShapeAttrsInfo()
     if (GetSelBlockTable() != ge::GRAPH_SUCCESS || GetTopkIndices() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    if (CheckSelInfo() != ge::GRAPH_SUCCESS) {
+    if (GetSeqLenIn() != ge::GRAPH_SUCCESS || CheckSelInfo() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    if (GetFullKvBlkTable() != ge::GRAPH_SUCCESS || GetSeqLenIn() != ge::GRAPH_SUCCESS) {
+    if (GetFullKvBlkTable() != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     if (GetInputDtypeInfo() != ge::GRAPH_SUCCESS) {
@@ -286,12 +285,11 @@ ge::graphStatus AvsgMatchTiling::DoOpTiling()
     tilingData_.set_stageOneMainCoreBsLoopNum(bsCoreFactor);
     tilingData_.set_stageOneTailCoreBsLoopNum(tailCoreBsFactor);
 
-    const int64_t paddedTopk = CeilAlign(topk_, MIN_STATE_SIZE);
-    const int64_t topkUb = CeilAlign(paddedTopk * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
-    const int64_t statusUb = CeilAlign(stateSize_ * 2 * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
-    const int64_t seqUb = CeilAlign(bsCoreFactor * static_cast<int64_t>(sizeof(int32_t)), ubBlockSize_);
-    OPS_ERR_IF(topkUb + statusUb + seqUb >= ubSize_,
-        OPS_LOG_E(context_->GetNodeName(), "StageOne UB is insufficient."), return ge::GRAPH_FAILED);
+    const auto required = avsg_match::StandaloneUbBytes(topk_, stateSize_, tilingData_.get_fullMaxBlockNum(),
+                                                       tilingData_.get_selMaxBlockNum(), bsCoreFactor, t_);
+    OPS_ERR_IF(required > static_cast<uint64_t>(ubSize_),
+        OPS_LOG_E(context_->GetNodeName(), "StageOne UB requires %lu bytes, available %ld.", required, ubSize_),
+        return ge::GRAPH_FAILED);
     context_->SetBlockDim(bsCoreNum);
     tilingKey_ = 0;
     return ge::GRAPH_SUCCESS;

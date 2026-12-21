@@ -501,13 +501,15 @@ function(add_bin_compile_target)
         get_filename_component(_op_name "${_op_info}" NAME)
         set(${_op_name}_dir ${_op_info})
         set(${_op_name}_apt_dir ${_op_info})
-        # The custom QLI GE type has a distinct generated file name, but its
-        # kernel sources and ASCEND_OP_NAME selection retain the old directory name.
+        # Custom GE types use prefixed filenames. The source directories and
+        # ASCEND_OP_NAME selectors still use the original operator names.
         if (_op_name STREQUAL "quant_lightning_indexer_v2")
             set(vllm_ascend_quant_lightning_indexer_v2_dir ${_op_info})
             if (DEFINED quant_lightning_indexer_v2_depends)
                 set(vllm_ascend_quant_lightning_indexer_v2_depends ${quant_lightning_indexer_v2_depends})
             endif()
+        elseif (_op_name STREQUAL "avsg_match")
+            set(vllm_ascend_avsg_match_dir ${_op_info})
         endif()
     endforeach()
 
@@ -613,6 +615,8 @@ function(add_bin_compile_target)
         set(_selected_op_name ${op_file})
         if (op_file STREQUAL "vllm_ascend_quant_lightning_indexer_v2")
             set(_selected_op_name quant_lightning_indexer_v2)
+        elseif (op_file STREQUAL "vllm_ascend_avsg_match")
+            set(_selected_op_name avsg_match)
         endif()
         if (DEFINED ASCEND_OP_NAME AND NOT "${ASCEND_OP_NAME}" STREQUAL "")
             if (NOT "${ASCEND_OP_NAME}" STREQUAL "all" AND NOT "${ASCEND_OP_NAME}" STREQUAL "ALL")

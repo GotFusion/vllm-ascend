@@ -15,5 +15,7 @@ add_ops_compile_options(
             -mllvm -cce-aicore-hoist-movemask=false
 )
 if (NOT BUILD_OPS_RTY_KERNEL)
-    add_modules_sources(OPTYPE avsg_match ACLNNTYPE aclnn)
+    add_modules_sources(OPTYPE vllm_ascend_avsg_match ACLNNTYPE aclnn)
+    # add_modules_sources only discovers *_infershape*.cpp automatically.
+    target_sources(${OPHOST_NAME}_infer_obj PRIVATE avsg_match_proto.cpp)
 endif()
