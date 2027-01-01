@@ -4,6 +4,7 @@ SRC_ROOT=${1:?source vllm-ascend checkout required}
 OUT_ROOT=${2:?private output root required}
 SOC=${SOC:-ascend950}
 OPS=${OPS:-fused_quant_lightning_indexer_avsg_match}
+USE_GIT_APPLY_SHIM=${USE_GIT_APPLY_SHIM:-0}
 mkdir -p "$OUT_ROOT"
 cp "$SRC_ROOT/tools/avsg/audit_policy_builds.py" "$OUT_ROOT/audit_policy_builds.py"
 SOURCE_TREE_SHA256=$(python3 - "$SRC_ROOT" <<'PY3'
@@ -46,10 +47,34 @@ command=bash build.sh --pkg --soc=$SOC --ops=$OPS -j4
 npu_execution=disabled
 EOF2
   status=0
+  shim_dir="$dst/shim-bin"
+  if [[ "$USE_GIT_APPLY_SHIM" == "1" ]]; then
+    mkdir -p "$shim_dir"
+    # CMake invokes this as `patch -p1 < patchfile`, so the shell has already
+    # connected stdin. Normalize only this input and apply it in the current tree.
+    cat > "$shim_dir/patch" <<'SHIM'
+#!/usr/bin/env python3
+import pathlib, subprocess, sys, tempfile
+if sys.argv[1:] != ['-p1']:
+    print('git-apply shim only supports -p1', file=sys.stderr); raise SystemExit(2)
+data=sys.stdin.buffer.read().replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+if not data.endswith(b'\n'): data += b'\n'
+with tempfile.NamedTemporaryFile() as f:
+    f.write(data); f.flush()
+    check=subprocess.run(['git','apply','--check','-p1',f.name])
+    if check.returncode: raise SystemExit(check.returncode)
+    raise SystemExit(subprocess.run(['git','apply','-p1',f.name]).returncode)
+SHIM
+    chmod +x "$shim_dir/patch"
+    printf 'git_apply_shim=enabled\nshim_path=%s\n' "$shim_dir" >> "$dst/build-invocation.txt"
+  else
+    printf 'git_apply_shim=disabled\n' >> "$dst/build-invocation.txt"
+  fi
   (
     cd "$dst/csrc"
     export VLLM_ASCEND_BUILD_CACHE_DIR="$dst/build_cache"
     export BUILD_DIR="$dst/csrc/build" OUTPUT_DIR="$dst/csrc/output" BUILD_OUT_DIR="$dst/csrc/build_out" AVSG_STRIPE_POLICY="$policy"
+    if [[ "$USE_GIT_APPLY_SHIM" == "1" ]]; then export PATH="$shim_dir:$PATH"; fi
     bash build.sh --pkg --soc="$SOC" --ops="$OPS" -j4
   ) >"$dst/build-$policy.log" 2>&1 || status=$?
   if [[ $status -eq 0 ]]; then result=PASS; else result=FAILED; overall=1; fi
