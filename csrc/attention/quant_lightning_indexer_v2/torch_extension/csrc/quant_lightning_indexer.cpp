@@ -95,7 +95,8 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
                                          const c10::optional<at::Tensor> &candidateBlockLength = c10::nullopt,
                                          int64_t enableDcp = 0, int64_t cpWorld = 1, int64_t cpRank = 0,
                                          int64_t cpInterleaveSize = 1,
-                                         const c10::optional<at::Tensor> &causalSeqlensKvGlobal = c10::nullopt)
+                                         const c10::optional<at::Tensor> &causalSeqlensKvGlobal = c10::nullopt,
+                                         int64_t metadataSize = QLI_V2_METADATA_SIZE)
 {
     at::Device outputDevice = at::Device(std::string("npu"));
     if (cuSeqlensQ.has_value()) {
@@ -112,7 +113,7 @@ at::Tensor QuantLightningIndexerMetadata(int64_t numHeadsQ, int64_t numHeadsK, i
         outputDevice = causalSeqlensKvGlobal.value().device();
     }
 
-    at::Tensor output = torch::empty({QLI_V2_METADATA_SIZE}, torch::dtype(torch::kInt32).device(outputDevice));
+    at::Tensor output = torch::empty({metadataSize}, torch::dtype(torch::kInt32).device(outputDevice));
     auto cuSeqlensQVal = get_valid_tensor(cuSeqlensQ, outputDevice);
     auto cuSeqlensKVal = get_valid_tensor(cuSeqlensK, outputDevice);
     auto sequsedQVal = get_valid_tensor(sequsedQ, outputDevice);

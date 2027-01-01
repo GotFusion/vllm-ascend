@@ -14,8 +14,15 @@ import torch
 from cann_ops_transformer.op_builder import OpBuilder, get_as_library
 from torch.library import impl
 
-QLI_METADATA_SIZE = 1024
+QLI_METADATA_ALIGNMENT = 1024
 QLI_METADATA_OP_NAME = "quant_lightning_indexer_metadata"
+
+
+def _calculate_metadata_size(device=None):
+    """Match the official LI V2 producer's device-sized metadata contract."""
+    properties = torch.npu.get_device_properties(device)
+    core_size = 8 * (properties.cube_core_num + properties.vector_core_num)
+    return ((core_size + QLI_METADATA_ALIGNMENT - 1) // QLI_METADATA_ALIGNMENT) * QLI_METADATA_ALIGNMENT
 
 
 def _arch22_score_is_fp32():
@@ -97,7 +104,7 @@ class QuantLightningIndexerOpBuilder(OpBuilder):
             cp_kv_cache_interleave_size: int | None = None,
             candidate_block_length: torch.Tensor | None = None,
         ):
-            return torch.empty((QLI_METADATA_SIZE), dtype=torch.int32, device="npu")
+            return torch.empty((_calculate_metadata_size()), dtype=torch.int32, device="npu")
 
         @impl(get_as_library(), self.name, "Meta")
         def quant_lightning_indexer_meta(
@@ -277,6 +284,9 @@ def quant_lightning_indexer_metadata(
     cp_kv_cache_interleave_size = 1 if cp_kv_cache_interleave_size is None else cp_kv_cache_interleave_size
 
     op_module = quant_lightning_indexer_op_builder.load()
+    tensors = (cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k, causal_seqlens_kv_global)
+    device = next((tensor.device for tensor in tensors if tensor is not None), torch.npu.current_device())
+    metadata_size = _calculate_metadata_size(device)
     return op_module.quant_lightning_indexer_metadata(
         num_heads_q,
         num_heads_k,
@@ -301,6 +311,7 @@ def quant_lightning_indexer_metadata(
         cp_rank,
         cp_kv_cache_interleave_size,
         candidate_block_length,
+        metadata_size,
     )
 
 
