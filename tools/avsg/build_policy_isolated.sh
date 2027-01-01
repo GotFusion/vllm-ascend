@@ -6,6 +6,7 @@ SOC=${SOC:-ascend950}
 OPS=${OPS:-fused_quant_lightning_indexer_avsg_match}
 USE_GIT_APPLY_SHIM=${USE_GIT_APPLY_SHIM:-0}
 DECORATOR_PYTHONPATH=${DECORATOR_PYTHONPATH:-}
+COMPAT_PYTHONPATH=${COMPAT_PYTHONPATH:-}
 POLICIES=${POLICIES:-default relax dynamic}
 mkdir -p "$OUT_ROOT"
 cp "$SRC_ROOT/tools/avsg/audit_policy_builds.py" "$OUT_ROOT/audit_policy_builds.py"
@@ -48,6 +49,7 @@ cmake_policy=-DAVSG_STRIPE_POLICY=$policy
 command=bash build.sh --pkg --soc=$SOC --ops=$OPS -j4
 npu_execution=disabled
 decorator_pythonpath=$DECORATOR_PYTHONPATH
+compat_pythonpath=$COMPAT_PYTHONPATH
 EOF2
   status=0
   shim_dir="$dst/shim-bin"
@@ -81,6 +83,7 @@ SHIM
     export VLLM_ASCEND_BUILD_CACHE_DIR="$dst/build_cache"
     export BUILD_DIR="$dst/csrc/build" OUTPUT_DIR="$dst/csrc/output" BUILD_OUT_DIR="$dst/csrc/build_out" AVSG_STRIPE_POLICY="$policy"
     if [[ "$USE_GIT_APPLY_SHIM" == "1" ]]; then export PATH="$shim_dir:$PATH"; fi
+    if [[ -n "$COMPAT_PYTHONPATH" ]]; then export PYTHONPATH="$COMPAT_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}"; fi
     if [[ -n "$DECORATOR_PYTHONPATH" ]]; then export PYTHONPATH="$DECORATOR_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}"; fi
     bash build.sh --pkg --soc="$SOC" --ops="$OPS" -j4
   ) >"$dst/build-$policy.log" 2>&1 || status=$?
