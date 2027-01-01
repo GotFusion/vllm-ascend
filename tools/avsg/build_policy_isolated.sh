@@ -66,7 +66,10 @@ with tempfile.NamedTemporaryFile() as f:
     raise SystemExit(subprocess.run(['git','apply','-p1',f.name]).returncode)
 SHIM
     chmod +x "$shim_dir/patch"
-    printf 'git_apply_shim=enabled\nshim_path=%s\n' "$shim_dir" >> "$dst/build-invocation.txt"
+    printf 'git_apply_shim=enabled\nshim_path=%s\nshim_sha256=%s\n' "$shim_dir" "$(sha256sum "$shim_dir/patch" | awk '{print $1}')" >> "$dst/build-invocation.txt"
+    for patch_file in "$dst/csrc/cmake/third_party/build/modules/patch/"*.patch; do
+      [[ -f "$patch_file" ]] && printf 'patch_%s_sha256=%s\n' "$(basename "$patch_file")" "$(sha256sum "$patch_file" | awk '{print $1}')" >> "$dst/build-invocation.txt"
+    done
   else
     printf 'git_apply_shim=disabled\n' >> "$dst/build-invocation.txt"
   fi
