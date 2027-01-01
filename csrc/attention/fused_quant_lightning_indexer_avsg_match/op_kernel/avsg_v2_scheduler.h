@@ -21,9 +21,11 @@ constexpr uint32_t kMaxCubes = 64;
 constexpr uint32_t kMaxBatch = 128;
 constexpr uint32_t kMaxDecodeRows = 14;
 constexpr uint32_t kDefaultStripeTopkMultiplier = 4;
+enum class StripeDecision { DefaultProfile, RelaxExactQ1, DynamicShape };
 struct StripePolicy {
     uint32_t topkMultiplier = kDefaultStripeTopkMultiplier;
     bool useProfiledFp8Tiers = false;
+    StripeDecision decision = StripeDecision::DefaultProfile;
 };
 
 template <bool PlainFp8> AVSG_SCHED_INLINE StripePolicy QuantizedStripePolicy()
@@ -31,9 +33,9 @@ template <bool PlainFp8> AVSG_SCHED_INLINE StripePolicy QuantizedStripePolicy()
 #if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
     static_assert(AVSG_TEST_STRIPE_TOPK_MULTIPLIER >= 0 && AVSG_TEST_STRIPE_TOPK_MULTIPLIER <= 32,
                   "test stripe multiplier must be between 0 (LongDecode) and 32");
-    return {AVSG_TEST_STRIPE_TOPK_MULTIPLIER, false};
+    return {AVSG_TEST_STRIPE_TOPK_MULTIPLIER, false, StripeDecision::RelaxExactQ1};
 #else
-    return {kDefaultStripeTopkMultiplier, PlainFp8};
+    return {kDefaultStripeTopkMultiplier, PlainFp8, StripeDecision::DefaultProfile};
 #endif
 }
 
@@ -292,7 +294,7 @@ AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
     constexpr uint32_t profiledTopk = 2048, profiledKeys = 64U * 1024;
     constexpr uint32_t q1LdShards = 8, q4StripeShards = 2;
     const bool profiledFp8 = c.stripePolicy.useProfiledFp8Tiers && c.topk == profiledTopk;
-    bool allQ1Ld = profiledFp8;
+    bool allQ1Ld = profiledFp8 && c.stripePolicy.decision == StripeDecision::DefaultProfile;
     bool allQ4Stripe = profiledFp8 && c.q4Mode == Q4Mode::ParallelRows;
     bool fitsStripeCutoff = true;
     for (uint32_t i = 0; i < w.stripeCount; ++i) {
@@ -304,6 +306,19 @@ AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
         if (!fitsStripeCutoff && !allQ4Stripe) {
             return false;
         }
+    }
+    if (c.stripePolicy.decision == StripeDecision::DynamicShape) {
+        // Candidate only. Keep the default path unchanged and select LongDecode
+        // when a short row count and low shard parallelism make the full stripe
+        // less attractive than row-balanced work. This is Host-testable and is
+        // not enabled by the production policy.
+        bool preferLongDecode = true;
+        for (uint32_t i = 0; i < w.stripeCount; ++i) {
+            const auto& s = w.stripes[i];
+            const uint64_t longest = Min(uint64_t(s.keys), uint64_t(CeilDiv(s.maxShards, s.shards)) * kStripeKeys);
+            preferLongDecode = preferLongDecode && s.rows == 1 && s.shards <= 8 && longest >= uint64_t(c.topk) * 4;
+        }
+        return !preferLongDecode;
     }
     return !allQ1Ld;
 }

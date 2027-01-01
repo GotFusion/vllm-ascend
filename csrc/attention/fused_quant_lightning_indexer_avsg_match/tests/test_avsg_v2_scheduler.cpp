@@ -870,6 +870,42 @@ void CheckM511aBoundaryMatrix(RunCounts& count)
     }
 }
 
+void CheckM511aCandidatePolicies(RunCounts& count)
+{
+    constexpr uint32_t topk = 2048;
+    // B4 at exactly 64K is the profiled eight-shard shape. The default policy
+    // takes LongDecode, the relaxed policy takes ScoreStripe, and the dynamic
+    // candidate uses its row/shard rule. The output contract is unchanged.
+    const auto shape = Uniform(4, 1, 65536);
+    auto base = MakeConfig(shape, 32, 1, topk, 32, Q4Mode::ParallelRows);
+    base.stripePolicy = QuantizedStripePolicy<true>();
+    const auto defaultPlans = Verify(shape, base, count);
+    auto relaxed = base;
+    relaxed.stripePolicy.decision = StripeDecision::RelaxExactQ1;
+    relaxed.stripePolicy.useProfiledFp8Tiers = false;
+    const auto relaxedPlans = Verify(shape, relaxed, count);
+    auto dynamic = base;
+    dynamic.stripePolicy.decision = StripeDecision::DynamicShape;
+    const auto dynamicPlans = Verify(shape, dynamic, count);
+    CHECK(defaultPlans.front().tier == Tier::LongDecode);
+    CHECK(relaxedPlans.front().tier == Tier::ScoreStripe);
+    CHECK(dynamicPlans.front().tier == Tier::LongDecode);
+
+    for (const uint32_t keys : {65535U, 65536U, 65537U}) {
+        for (const uint32_t batch : {1U, 2U, 8U}) {
+            for (const uint32_t cache : {4096U, 8192U}) {
+                (void)cache;
+                const auto s = Uniform(batch, 1, keys);
+                auto cfg = MakeConfig(s, 32, 1, topk, 32, Q4Mode::ParallelRows);
+                cfg.stripePolicy = QuantizedStripePolicy<true>();
+                cfg.stripePolicy.decision = StripeDecision::DynamicShape;
+                const auto plans = Verify(s, cfg, count);
+                CHECK(!plans.empty());
+            }
+        }
+    }
+}
+
 void CheckExtendedCases(RunCounts& count)
 {
     // Sweep every batch size, rotating query span, head count, KV length
@@ -1152,6 +1188,7 @@ int main()
         CheckHead64Handoff();
         CheckQuantizedStripePolicy(count);
         CheckM511aBoundaryMatrix(count);
+        CheckM511aCandidatePolicies(count);
         CheckDecodeCacheHints();
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "
