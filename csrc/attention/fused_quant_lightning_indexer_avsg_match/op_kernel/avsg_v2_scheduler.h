@@ -34,6 +34,10 @@ template <bool PlainFp8> AVSG_SCHED_INLINE StripePolicy QuantizedStripePolicy()
     static_assert(AVSG_TEST_STRIPE_TOPK_MULTIPLIER >= 0 && AVSG_TEST_STRIPE_TOPK_MULTIPLIER <= 32,
                   "test stripe multiplier must be between 0 (LongDecode) and 32");
     return {AVSG_TEST_STRIPE_TOPK_MULTIPLIER, false, StripeDecision::RelaxExactQ1};
+#elif defined(AVSG_STRIPE_DECISION_DYNAMIC)
+    return {kDefaultStripeTopkMultiplier, PlainFp8, StripeDecision::DynamicShape};
+#elif defined(AVSG_STRIPE_DECISION_RELAX)
+    return {kDefaultStripeTopkMultiplier, false, StripeDecision::RelaxExactQ1};
 #else
     return {kDefaultStripeTopkMultiplier, PlainFp8, StripeDecision::DefaultProfile};
 #endif

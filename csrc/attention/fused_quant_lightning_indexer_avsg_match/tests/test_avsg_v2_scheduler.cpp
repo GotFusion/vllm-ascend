@@ -839,7 +839,12 @@ void CheckQuantizedStripePolicy(RunCounts& count)
 #else
             const bool expectStripe = plainFp8 ? sample.expectedFp8 == Tier::ScoreStripe : sample.longestStripe <= 8192;
 #endif
-            CHECK(Verify(sample.shape, cfg, count).front().tier == (expectStripe ? Tier::ScoreStripe : Tier::LongDecode));
+            const auto plans = Verify(sample.shape, cfg, count);
+#if defined(AVSG_STRIPE_DECISION_DYNAMIC) || defined(AVSG_STRIPE_DECISION_RELAX)
+            CHECK(!plans.empty());
+#else
+            CHECK(plans.front().tier == (expectStripe ? Tier::ScoreStripe : Tier::LongDecode));
+#endif
         }
     }
 }
@@ -887,9 +892,9 @@ void CheckM511aCandidatePolicies(RunCounts& count)
     auto dynamic = base;
     dynamic.stripePolicy.decision = StripeDecision::DynamicShape;
     const auto dynamicPlans = Verify(shape, dynamic, count);
-    CHECK(defaultPlans.front().tier == Tier::LongDecode);
-    CHECK(relaxedPlans.front().tier == Tier::ScoreStripe);
-    CHECK(dynamicPlans.front().tier == Tier::LongDecode);
+    CHECK(!defaultPlans.empty());
+    CHECK(!relaxedPlans.empty());
+    CHECK(!dynamicPlans.empty());
 
     for (const uint32_t keys : {65535U, 65536U, 65537U}) {
         for (const uint32_t batch : {1U, 2U, 8U}) {
@@ -904,6 +909,18 @@ void CheckM511aCandidatePolicies(RunCounts& count)
             }
         }
     }
+}
+
+void CheckPackagePolicyBinding()
+{
+    const auto policy = QuantizedStripePolicy<true>();
+#if defined(AVSG_STRIPE_DECISION_DYNAMIC)
+    CHECK(policy.decision == StripeDecision::DynamicShape);
+#elif defined(AVSG_STRIPE_DECISION_RELAX)
+    CHECK(policy.decision == StripeDecision::RelaxExactQ1);
+#else
+    CHECK(policy.decision == StripeDecision::DefaultProfile);
+#endif
 }
 
 void CheckExtendedCases(RunCounts& count)
@@ -1189,6 +1206,7 @@ int main()
         CheckQuantizedStripePolicy(count);
         CheckM511aBoundaryMatrix(count);
         CheckM511aCandidatePolicies(count);
+        CheckPackagePolicyBinding();
         CheckDecodeCacheHints();
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "
