@@ -6,6 +6,14 @@ SOC=${SOC:-ascend950}
 OPS=${OPS:-fused_quant_lightning_indexer_avsg_match}
 mkdir -p "$OUT_ROOT"
 cp "$SRC_ROOT/tools/avsg/audit_policy_builds.py" "$OUT_ROOT/audit_policy_builds.py"
+SOURCE_TREE_SHA256=$(python3 - "$SRC_ROOT" <<'PY3'
+import hashlib, pathlib, sys
+r=pathlib.Path(sys.argv[1]); h=hashlib.sha256()
+for p in sorted(x for x in r.rglob('*') if x.is_file() and '.git' not in x.parts and not any(k in x.parts for k in ('build','build_cache','build_out','output'))):
+    rel=p.relative_to(r).as_posix().encode(); h.update(len(rel).to_bytes(8,'big')); h.update(rel); h.update(hashlib.sha256(p.read_bytes()).digest())
+print(h.hexdigest())
+PY3
+)
 overall=0
 for policy in default relax dynamic; do
   dst="$OUT_ROOT/$policy"
@@ -24,14 +32,7 @@ s=s.replace('OUTPUT_DIR=${CURRENT_DIR}/output', f'OUTPUT_DIR="{root}/csrc/output
 s=s.replace('BUILD_OUT_DIR=${CURRENT_DIR}/build_out', f'BUILD_OUT_DIR="{root}/csrc/build_out"', 1)
 p.write_text(s)
 PY2
-  src_sha=$(python3 - "$dst" <<'PY3'
-import hashlib, pathlib, sys
-r=pathlib.Path(sys.argv[1]); h=hashlib.sha256()
-for p in sorted(x for x in r.rglob('*') if x.is_file() and '.git' not in x.parts and 'build' not in x.parts and 'output' not in x.parts and 'build_cache' not in x.parts):
-    rel=p.relative_to(r).as_posix().encode(); h.update(len(rel).to_bytes(8,'big')); h.update(rel); h.update(hashlib.sha256(p.read_bytes()).digest())
-print(h.hexdigest())
-PY3
-)
+  src_sha="$SOURCE_TREE_SHA256"
   cat > "$dst/build-invocation.txt" <<EOF2
 policy=$policy
 source_root=$SRC_ROOT
