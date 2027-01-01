@@ -317,7 +317,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("max_seqlen_k"), py::arg("layout_q"), py::arg("layout_k"), py::arg("mask_mode"), py::arg("cmp_ratio"),
           py::arg("candidate_block_length") = py::none(), py::arg("enable_dcp") = 0, py::arg("cp_world") = 1,
           py::arg("cp_rank") = 0, py::arg("cp_kv_cache_interleave_size") = 1,
-          py::arg("causal_seqlens_kv_global") = py::none());
+          py::arg("causal_seqlens_kv_global") = py::none(), py::arg("metadata_size") = QLI_V2_METADATA_SIZE);
     m.def("quant_lightning_indexer", &QuantLightningIndexer, "quant_lightning_indexer");
     // candidate_block_length 同为后加的可选输入：最后一个参数必须显式 py::arg 默认值，
     // 否则 pybind 会把全部参数当必填（原有 24 参调用方会 TypeError）。
