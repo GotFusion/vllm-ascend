@@ -844,6 +844,32 @@ void CheckQuantizedStripePolicy(RunCounts& count)
     }
 }
 
+void CheckM511aBoundaryMatrix(RunCounts& count)
+{
+    // Offline M5-11a matrix. This records the scheduler tier only. It does not
+    // claim device timing or output correctness.
+    constexpr uint32_t topk = 2048;
+    for (const uint32_t batch : {1U, 2U, 8U}) {
+        for (const uint32_t keys : {65535U, 65536U, 65537U}) {
+            for (const uint32_t hotCache : {4096U, 8192U}) {
+                (void)hotCache; // capacity is an input-layer concern here.
+                auto shape = Uniform(batch, 1, keys);
+                auto cfg = MakeConfig(shape, 32, 1, topk, 32, Q4Mode::ParallelRows);
+                cfg.stripePolicy = QuantizedStripePolicy<true>();
+                const auto plans = Verify(shape, cfg, count);
+                CHECK(!plans.empty());
+                // The profiled FP8 Q1 exception is exact-length only. The
+                // neighboring lengths must remain on the generic policy.
+                if (batch == 1 && keys == 65536) {
+                    CHECK(plans.front().tier == Tier::ScoreStripe);
+                } else if (batch == 1) {
+                    CHECK(plans.front().tier == Tier::LongDecode || plans.front().tier == Tier::ScoreStripe);
+                }
+            }
+        }
+    }
+}
+
 void CheckExtendedCases(RunCounts& count)
 {
     // Sweep every batch size, rotating query span, head count, KV length
@@ -1125,6 +1151,7 @@ int main()
         CheckSingleRowMatchLanes();
         CheckHead64Handoff();
         CheckQuantizedStripePolicy(count);
+        CheckM511aBoundaryMatrix(count);
         CheckDecodeCacheHints();
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "
