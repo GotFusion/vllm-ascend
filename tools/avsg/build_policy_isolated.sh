@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -uo pipefail
+SRC_ROOT=${1:?source vllm-ascend checkout required}
+OUT_ROOT=${2:?private output root required}
+SOC=${SOC:-ascend950}
+OPS=${OPS:-fused_quant_lightning_indexer_avsg_match}
+mkdir -p "$OUT_ROOT"
+cp "$SRC_ROOT/tools/avsg/audit_policy_builds.py" "$OUT_ROOT/audit_policy_builds.py"
+overall=0
+for policy in default relax dynamic; do
+  dst="$OUT_ROOT/$policy"
+  if [[ -e "$dst" ]]; then echo "refusing existing destination $dst" >&2; exit 2; fi
+  mkdir -p "$dst"
+  tar -C "$SRC_ROOT" --exclude=.git -cf - . | tar -C "$dst" -xf -
+  mkdir -p "$dst/build_cache" "$dst/build_out" "$dst/output"
+  python3 - "$dst/csrc/build.sh" "$policy" "$dst" <<'PY2'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); policy=sys.argv[2]; root=sys.argv[3]
+s=p.read_text()
+s=s.replace('CUSTOM_OPTION="-DBUILD_OPEN_PROJECT=ON"', f'CUSTOM_OPTION="-DBUILD_OPEN_PROJECT=ON -DAVSG_STRIPE_POLICY={policy}"', 1)
+s=s.replace('BUILD_DIR=${CURRENT_DIR}/build', f'BUILD_DIR="{root}/csrc/build"', 1)
+s=s.replace('OUTPUT_DIR=${CURRENT_DIR}/output', f'OUTPUT_DIR="{root}/csrc/output"', 1)
+s=s.replace('BUILD_OUT_DIR=${CURRENT_DIR}/build_out', f'BUILD_OUT_DIR="{root}/csrc/build_out"', 1)
+p.write_text(s)
+PY2
+  src_sha=$(python3 - "$dst" <<'PY3'
+import hashlib, pathlib, sys
+r=pathlib.Path(sys.argv[1]); h=hashlib.sha256()
+for p in sorted(x for x in r.rglob('*') if x.is_file() and '.git' not in x.parts and 'build' not in x.parts and 'output' not in x.parts and 'build_cache' not in x.parts):
+    rel=p.relative_to(r).as_posix().encode(); h.update(len(rel).to_bytes(8,'big')); h.update(rel); h.update(hashlib.sha256(p.read_bytes()).digest())
+print(h.hexdigest())
+PY3
+)
+  cat > "$dst/build-invocation.txt" <<EOF2
+policy=$policy
+source_root=$SRC_ROOT
+source_tree_sha256=$src_sha
+build_dir=$dst/csrc/build
+cache_dir=$dst/build_cache
+build_out_dir=$dst/csrc/build_out
+output_dir=$dst/csrc/output
+cmake_policy=-DAVSG_STRIPE_POLICY=$policy
+command=bash build.sh --pkg --soc=$SOC --ops=$OPS -j4
+npu_execution=disabled
+EOF2
+  status=0
+  (
+    cd "$dst/csrc"
+    export VLLM_ASCEND_BUILD_CACHE_DIR="$dst/build_cache"
+    export BUILD_DIR="$dst/csrc/build" OUTPUT_DIR="$dst/csrc/output" BUILD_OUT_DIR="$dst/csrc/build_out" AVSG_STRIPE_POLICY="$policy"
+    bash build.sh --pkg --soc="$SOC" --ops="$OPS" -j4
+  ) >"$dst/build-$policy.log" 2>&1 || status=$?
+  if [[ $status -eq 0 ]]; then result=PASS; else result=FAILED; overall=1; fi
+  printf 'build_status=%s\nexit_code=%s\n' "$result" "$status" >> "$dst/build-invocation.txt"
+  python3 "$OUT_ROOT/audit_policy_builds.py" "$OUT_ROOT" --output "$dst/build-audit.json" || overall=1
+done
+exit "$overall"
