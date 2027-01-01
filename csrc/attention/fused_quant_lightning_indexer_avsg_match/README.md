@@ -29,11 +29,13 @@ Use tensors on the same device. The key and key scale can be views with spacing 
 | seqused_k | int32 `[B]` | Valid index KV rows per request, including zero. For fourfold compression this counts compressed rows |
 | seqused_q (optional) | int32 `[B]` | Active query rows in each physical span, starting at its first row. Omit when every allocated row is active |
 | cmp_residual_k | int32 `[B]` | Required at compression ratio 4. The original length is `4 * seqused_k + cmp_residual_k` with remainder 0–3. Omit at ratio 1 |
-| block_table | int32 `[B,full_pages_per_request]` | Physical source page IDs in the key cache |
+| block_table | int32 `[B,full_pages_per_request]` | Physical source page IDs used by the index-key read and KVMatch miss mapping |
 | hot_block_table | int32 `[B,C/P]` | Physical destination page IDs for each request's hot KV pool |
 | status | int32 `[B,2*C]`, mutable | Two packed AVSG state words per persistent slot |
 
 Choose `quant_mode=1` for FP8 (default), `5` for MXFP4 or `3` for MXFP8. The default `topk` is 2,048. Choose a multiple of 64 between 64 and 8,192 that fits the hot cache and the per-core UB budget. For example, with 32 heads, 128-token pages, 65,536 keys and one active query, 4,096 slots fit Top-K 4,096. At 8,192 slots, Top-K 8,192 would require 379,232 bytes for Match on a 950DT with 253,952 usable bytes. All three modes use `mask_mode=3`, `cmp_ratio=1` or `4`, `selection_topk_block_size=1` and `clear_mtp_tail=True`. At ratio 4, the index K, full source KV and hot KV must use the same compressed-row numbering. Each miss copies one such row.
+
+The fused kernel consumes `block_table` twice. LI uses it to read the paged index K, and KVMatch uses the same logical Top-K token IDs with it to produce the full-cache source row in `mapping`. A caller may use that source row for main KV when the indexer K and main KV page tables share scheduler page IDs or are proven equivalent row by row. If they use independent physical page tables, this API does not carry the second table, so the returned source row must be remapped before a main-KV copy or gather. The current operator does not perform that remap.
 
 Use 16, 24, 32 or 64 query heads (H) and a power-of-two page size P from 16 to 1,024 tokens. Source and hot page tables use the same P. The per-core UB check includes both tables, so a smaller page can limit the usable history at a given hot capacity. Each request has 2,048, 4,096, 8,192 or 16,384 hot slots (C). Its active query count must satisfy `used_q * topk <= C` and fit the per-core UB budget. T must be positive. For example, four active queries fit an 8K cache at Top-K 2,048; two disjoint queries require at least 4K slots. The 64-head path exchanges indices through global memory to leave Vector scratch available for scoring.
 
