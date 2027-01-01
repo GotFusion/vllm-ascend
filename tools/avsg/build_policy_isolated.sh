@@ -6,6 +6,7 @@ SOC=${SOC:-ascend950}
 OPS=${OPS:-fused_quant_lightning_indexer_avsg_match}
 USE_GIT_APPLY_SHIM=${USE_GIT_APPLY_SHIM:-0}
 DECORATOR_PYTHONPATH=${DECORATOR_PYTHONPATH:-}
+POLICIES=${POLICIES:-default relax dynamic}
 mkdir -p "$OUT_ROOT"
 cp "$SRC_ROOT/tools/avsg/audit_policy_builds.py" "$OUT_ROOT/audit_policy_builds.py"
 SOURCE_TREE_SHA256=$(python3 - "$SRC_ROOT" <<'PY3'
@@ -17,7 +18,7 @@ print(h.hexdigest())
 PY3
 )
 overall=0
-for policy in default relax dynamic; do
+for policy in $POLICIES; do
   dst="$OUT_ROOT/$policy"
   if [[ -e "$dst" ]]; then echo "refusing existing destination $dst" >&2; exit 2; fi
   mkdir -p "$dst"
