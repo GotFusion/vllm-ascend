@@ -16,8 +16,10 @@ def tree_sha(root):
     return h.hexdigest()
 def val(path,key):
     if not path.is_file(): return None
+    pat=re.compile(r'^'+re.escape(key)+r'(?::[^=]+)?=(.*)$')
     for line in path.read_text(errors='replace').splitlines():
-        if line.startswith(key+'='): return line.split('=',1)[1]
+        m=pat.match(line)
+        if m: return m.group(1)
     return None
 def files(root,name): return sorted({p for p in root.rglob(name) if p.is_file()})
 def audit(root):
