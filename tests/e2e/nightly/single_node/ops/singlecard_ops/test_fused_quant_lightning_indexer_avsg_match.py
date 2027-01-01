@@ -112,6 +112,11 @@ class Case:
         self.hot_pages = torch.randperm(batch * capacity // page_size, dtype=torch.int32, generator=generator).view(
             batch, -1
         )
+        # Keep the main-KV backing storage independent from the Indexer K tensor.
+        # Both views intentionally share scheduler block IDs through full_pages.
+        # This catches tests that only replay source row numbers without checking
+        # the value read from the main-KV view.
+        self.main_memory = 17 * torch.arange(pages * page_size, dtype=torch.long) + 3
         self.full_table = self.full_pages.npu()
         self.hot_table = self.hot_pages.npu()
         self.q_prefix = torch.tensor(self.bounds, dtype=torch.int32, device="npu")
@@ -289,11 +294,12 @@ def check_step(case, query, memory, match_state=None, *, expect_tail=True, origi
             assert len(src.unique()) == len(dst.unique()) == count
             assert torch.isin(src, source).all() and torch.isin(dst, hot).all()
             assert (plan[index, count:] == -1).all()
-            memory[dst] = src
+            memory[dst] = case.main_memory[src]
 
         # Check all active lanes after the last copy, including when multiple rows select the same token.
         torch.testing.assert_close(
-            memory[hot[slots[start:stop][valid]]], physical_rows(case.full_pages[b], ids[valid], case.page_size)
+            memory[hot[slots[start:stop][valid]]],
+            case.main_memory[physical_rows(case.full_pages[b], ids[valid], case.page_size)],
         )
         if active == 0 or length == 0:
             continue
@@ -304,7 +310,8 @@ def check_step(case, query, memory, match_state=None, *, expect_tail=True, origi
         if expect_tail and first_uncommitted < length:
             assert (ids[valid] >= first_uncommitted).any()
         torch.testing.assert_close(
-            memory[hot[resident]], physical_rows(case.full_pages[b], tokens[resident], case.page_size)
+            memory[hot[resident]],
+            case.main_memory[physical_rows(case.full_pages[b], tokens[resident], case.page_size)],
         )
         memory[hot[~resident]] = -1
     case.verified_steps += 1
