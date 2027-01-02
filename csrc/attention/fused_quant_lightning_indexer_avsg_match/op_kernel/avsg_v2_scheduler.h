@@ -34,12 +34,17 @@ template <bool PlainFp8> AVSG_SCHED_INLINE StripePolicy QuantizedStripePolicy()
     static_assert(AVSG_TEST_STRIPE_TOPK_MULTIPLIER >= 0 && AVSG_TEST_STRIPE_TOPK_MULTIPLIER <= 32,
                   "test stripe multiplier must be between 0 (LongDecode) and 32");
     return {AVSG_TEST_STRIPE_TOPK_MULTIPLIER, false, StripeDecision::RelaxExactQ1};
-#elif defined(AVSG_STRIPE_DECISION_DYNAMIC)
-    return {kDefaultStripeTopkMultiplier, PlainFp8, StripeDecision::DynamicShape};
-#elif defined(AVSG_STRIPE_DECISION_RELAX)
-    return {kDefaultStripeTopkMultiplier, false, StripeDecision::RelaxExactQ1};
 #else
-    return {kDefaultStripeTopkMultiplier, PlainFp8, StripeDecision::DefaultProfile};
+    // Only vary the FP8 Q1 decision. The profiled Q4 exception and MX cutoff stay intact.
+    StripePolicy policy{kDefaultStripeTopkMultiplier, PlainFp8, StripeDecision::DefaultProfile};
+    if constexpr (PlainFp8) {
+#if defined(AVSG_STRIPE_DECISION_DYNAMIC)
+        policy.decision = StripeDecision::DynamicShape;
+#elif defined(AVSG_STRIPE_DECISION_RELAX)
+        policy.decision = StripeDecision::RelaxExactQ1;
+#endif
+    }
+    return policy;
 #endif
 }
 
@@ -311,7 +316,7 @@ AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
             return false;
         }
     }
-    if (c.stripePolicy.decision == StripeDecision::DynamicShape) {
+    if (profiledFp8 && c.stripePolicy.decision == StripeDecision::DynamicShape) {
         // Candidate only. Keep the default path unchanged and select LongDecode
         // when a short row count and low shard parallelism make the full stripe
         // less attractive than row-balanced work. This is Host-testable and is

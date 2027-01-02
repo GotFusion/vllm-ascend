@@ -837,76 +837,56 @@ void CheckQuantizedStripePolicy(RunCounts& count)
             const bool expectStripe = cfg.batch < cfg.aicNum &&
                                       sample.longestStripe <= AVSG_TEST_STRIPE_TOPK_MULTIPLIER * cfg.topk;
 #else
-            const bool expectStripe = plainFp8 ? sample.expectedFp8 == Tier::ScoreStripe : sample.longestStripe <= 8192;
+            bool expectStripe = plainFp8 ? sample.expectedFp8 == Tier::ScoreStripe : sample.longestStripe <= 8192;
+            if (plainFp8 && sample.shape.Prefix(1) == 1) {
+                if (cfg.stripePolicy.decision == StripeDecision::RelaxExactQ1) {
+                    expectStripe = sample.longestStripe <= 8192;
+                } else if (cfg.stripePolicy.decision == StripeDecision::DynamicShape) {
+                    // Every Q1 row in this fixture with a full 8K stripe has at most eight shards.
+                    expectStripe = sample.longestStripe < 8192;
+                }
+            }
 #endif
             const auto plans = Verify(sample.shape, cfg, count);
-#if defined(AVSG_STRIPE_DECISION_DYNAMIC) || defined(AVSG_STRIPE_DECISION_RELAX)
-            CHECK(!plans.empty());
-#else
             CHECK(plans.front().tier == (expectStripe ? Tier::ScoreStripe : Tier::LongDecode));
-#endif
         }
     }
 }
 
 void CheckM511aBoundaryMatrix(RunCounts& count)
 {
-    // Offline M5-11a matrix. This records the scheduler tier only. It does not
-    // claim device timing or output correctness.
-    constexpr uint32_t topk = 2048;
-    for (const uint32_t batch : {1U, 2U, 8U}) {
+    // With 32 Cubes, B4 has eight shards. A single lagging row breaks the
+    // exact-length exception. A leading row crosses the generic stripe cutoff.
+    for (const uint32_t batch : {1U, 2U, 4U, 8U}) {
         for (const uint32_t keys : {65535U, 65536U, 65537U}) {
-            for (const uint32_t hotCache : {4096U, 8192U}) {
-                (void)hotCache; // capacity is an input-layer concern here.
-                auto shape = Uniform(batch, 1, keys);
-                auto cfg = MakeConfig(shape, 32, 1, topk, 32, Q4Mode::ParallelRows);
-                cfg.stripePolicy = QuantizedStripePolicy<true>();
-                const auto plans = Verify(shape, cfg, count);
-                CHECK(!plans.empty());
-                // The profiled FP8 Q1 exception is exact-length only. The
-                // neighboring lengths must remain on the generic policy.
-                if (batch == 1 && keys == 65536) {
-                    CHECK(plans.front().tier == Tier::ScoreStripe);
-                } else if (batch == 1) {
-                    CHECK(plans.front().tier == Tier::LongDecode || plans.front().tier == Tier::ScoreStripe);
-                }
-            }
+            auto shape = Uniform(batch, 1, keys);
+            auto cfg = MakeConfig(shape, 32, 1, 2048, 32, Q4Mode::ParallelRows);
+            cfg.stripePolicy = QuantizedStripePolicy<true>();
+            const auto plans = Verify(shape, cfg, count);
+#if !defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
+            const auto policy = cfg.stripePolicy.decision;
+            const bool shortB4 = keys < 65536 && policy != StripeDecision::DynamicShape;
+            const bool exactB4 = keys == 65536 && policy == StripeDecision::RelaxExactQ1;
+            const bool stripe = batch < 4 || (batch == 4 && (shortB4 || exactB4));
+            CHECK(plans.front().tier == (stripe ? Tier::ScoreStripe : Tier::LongDecode));
+#endif
         }
     }
 }
 
 void CheckM511aCandidatePolicies(RunCounts& count)
 {
-    constexpr uint32_t topk = 2048;
-    // B4 at exactly 64K is the profiled eight-shard shape. The default policy
-    // takes LongDecode, the relaxed policy takes ScoreStripe, and the dynamic
-    // candidate uses its row/shard rule. The output contract is unchanged.
-    const auto shape = Uniform(4, 1, 65536);
-    auto base = MakeConfig(shape, 32, 1, topk, 32, Q4Mode::ParallelRows);
-    base.stripePolicy = QuantizedStripePolicy<true>();
-    const auto defaultPlans = Verify(shape, base, count);
-    auto relaxed = base;
-    relaxed.stripePolicy.decision = StripeDecision::RelaxExactQ1;
-    relaxed.stripePolicy.useProfiledFp8Tiers = false;
-    const auto relaxedPlans = Verify(shape, relaxed, count);
-    auto dynamic = base;
-    dynamic.stripePolicy.decision = StripeDecision::DynamicShape;
-    const auto dynamicPlans = Verify(shape, dynamic, count);
-    CHECK(!defaultPlans.empty());
-    CHECK(!relaxedPlans.empty());
-    CHECK(!dynamicPlans.empty());
-
-    for (const uint32_t keys : {65535U, 65536U, 65537U}) {
-        for (const uint32_t batch : {1U, 2U, 8U}) {
-            for (const uint32_t cache : {4096U, 8192U}) {
-                (void)cache;
-                const auto s = Uniform(batch, 1, keys);
-                auto cfg = MakeConfig(s, 32, 1, topk, 32, Q4Mode::ParallelRows);
-                cfg.stripePolicy = QuantizedStripePolicy<true>();
-                cfg.stripePolicy.decision = StripeDecision::DynamicShape;
-                const auto plans = Verify(s, cfg, count);
-                CHECK(!plans.empty());
-            }
+    for (const uint32_t firstKeys : {65535U, 65536U, 65537U}) {
+        auto shape = Uniform(4, 1, 65536);
+        shape.keys.front() = firstKeys;
+        auto cfg = MakeConfig(shape, 32, 1, 2048, 32, Q4Mode::ParallelRows);
+        for (const auto policy : {StripeDecision::DefaultProfile, StripeDecision::RelaxExactQ1,
+                                  StripeDecision::DynamicShape}) {
+            cfg.stripePolicy = {kDefaultStripeTopkMultiplier, true, policy};
+            const auto plans = Verify(shape, cfg, count);
+            const bool stripe = policy == StripeDecision::DefaultProfile ? firstKeys < 65536 :
+                                policy == StripeDecision::RelaxExactQ1 && firstKeys <= 65536;
+            CHECK(plans.front().tier == (stripe ? Tier::ScoreStripe : Tier::LongDecode));
         }
     }
 }
@@ -914,12 +894,18 @@ void CheckM511aCandidatePolicies(RunCounts& count)
 void CheckPackagePolicyBinding()
 {
     const auto policy = QuantizedStripePolicy<true>();
-#if defined(AVSG_STRIPE_DECISION_DYNAMIC)
+#if defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
+    CHECK(policy.topkMultiplier == AVSG_TEST_STRIPE_TOPK_MULTIPLIER);
+#elif defined(AVSG_STRIPE_DECISION_DYNAMIC)
     CHECK(policy.decision == StripeDecision::DynamicShape);
 #elif defined(AVSG_STRIPE_DECISION_RELAX)
     CHECK(policy.decision == StripeDecision::RelaxExactQ1);
 #else
     CHECK(policy.decision == StripeDecision::DefaultProfile);
+#endif
+#if !defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
+    CHECK(policy.useProfiledFp8Tiers);
+    CHECK(QuantizedStripePolicy<false>().decision == StripeDecision::DefaultProfile);
 #endif
 }
 
