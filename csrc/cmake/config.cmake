@@ -236,9 +236,19 @@ if (BUILD_OPEN_PROJECT)
 
         string(REPLACE ";" "::" EP_ASCEND_OP_NAME "${ASCEND_OP_NAME}")
 
+        # Kernel options are generated in a separate CMake cache during prepare_build.
+        set(_avsg_prepare_args)
+        if (DEFINED AVSG_STRIPE_POLICY)
+            if (NOT AVSG_STRIPE_POLICY MATCHES "^(default|relax|dynamic)$")
+                message(FATAL_ERROR "Invalid AVSG_STRIPE_POLICY")
+            endif ()
+            set(_avsg_prepare_args --avsg-stripe-policy "${AVSG_STRIPE_POLICY}")
+        endif ()
+
         execute_process(COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/cmake/scripts/prepare.sh
                 -s ${CMAKE_CURRENT_SOURCE_DIR}
                 -b ${CMAKE_CURRENT_BINARY_DIR}/prepare_build
+                ${_avsg_prepare_args}
                 -p ${ASCEND_CANN_PACKAGE_PATH}
                 --autogen-dir ${ASCEND_AUTOGEN_DIR}
                 --build-open-project ${BUILD_OPEN_PROJECT}

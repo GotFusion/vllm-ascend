@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -uo pipefail
+set -euo pipefail
 SRC_ROOT=${1:?source vllm-ascend checkout required}
 OUT_ROOT=${2:?private output root required}
 SOC=${SOC:-ascend950}
@@ -20,6 +20,10 @@ PY3
 )
 overall=0
 for policy in $POLICIES; do
+  case "$policy" in
+    default|relax|dynamic) ;;
+    *) echo "Unknown AVSG policy: $policy" >&2; exit 2 ;;
+  esac
   dst="$OUT_ROOT/$policy"
   if [[ -e "$dst" ]]; then echo "refusing existing destination $dst" >&2; exit 2; fi
   mkdir -p "$dst"
@@ -30,6 +34,8 @@ from pathlib import Path
 import sys
 p=Path(sys.argv[1]); policy=sys.argv[2]; root=sys.argv[3]
 s=p.read_text()
+if s.count('CUSTOM_OPTION="-DBUILD_OPEN_PROJECT=ON"') != 1:
+    raise SystemExit("cannot locate the policy injection point")
 s=s.replace('CUSTOM_OPTION="-DBUILD_OPEN_PROJECT=ON"', f'CUSTOM_OPTION="-DBUILD_OPEN_PROJECT=ON -DAVSG_STRIPE_POLICY={policy}"', 1)
 s=s.replace('BUILD_DIR=${CURRENT_DIR}/build', f'BUILD_DIR="{root}/csrc/build"', 1)
 s=s.replace('OUTPUT_DIR=${CURRENT_DIR}/output', f'OUTPUT_DIR="{root}/csrc/output"', 1)
@@ -81,12 +87,19 @@ SHIM
   (
     cd "$dst/csrc"
     export VLLM_ASCEND_BUILD_CACHE_DIR="$dst/build_cache"
-    export BUILD_DIR="$dst/csrc/build" OUTPUT_DIR="$dst/csrc/output" BUILD_OUT_DIR="$dst/csrc/build_out" AVSG_STRIPE_POLICY="$policy"
+    export BUILD_DIR="$dst/csrc/build" OUTPUT_DIR="$dst/csrc/output" BUILD_OUT_DIR="$dst/csrc/build_out"
     if [[ "$USE_GIT_APPLY_SHIM" == "1" ]]; then export PATH="$shim_dir:$PATH"; fi
     if [[ -n "$COMPAT_PYTHONPATH" ]]; then export PYTHONPATH="$COMPAT_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}"; fi
     if [[ -n "$DECORATOR_PYTHONPATH" ]]; then export PYTHONPATH="$DECORATOR_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}"; fi
-    bash build.sh --pkg --soc="$SOC" --ops="$OPS" -j4
+    # The nested make in prepare.sh does not inherit the outer -j4 limit.
+    MAX_JOBS=4 bash build.sh --pkg --soc="$SOC" --ops="$OPS" -j4
   ) >"$dst/build-$policy.log" 2>&1 || status=$?
+  for cache in "$dst/csrc/build/"{,prepare_build/}CMakeCache.txt; do
+    if ! grep -Eq "^AVSG_STRIPE_POLICY:[^=]+=$policy$" "$cache"; then
+      echo "AVSG policy mismatch: expected $policy in $cache" >&2
+      if [[ $status -eq 0 ]]; then status=2; fi
+    fi
+  done
   if [[ $status -eq 0 ]]; then result=PASS; else result=FAILED; overall=1; fi
   printf 'build_status=%s\nexit_code=%s\n' "$result" "$status" >> "$dst/build-invocation.txt"
   python3 "$OUT_ROOT/audit_policy_builds.py" "$OUT_ROOT" --output "$dst/build-audit.json" || overall=1

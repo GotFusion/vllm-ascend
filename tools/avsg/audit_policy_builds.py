@@ -80,6 +80,7 @@ def audit(root):
             syms += [x for x in q.stdout.splitlines() if "aclnnFusedQuantLightningIndexerAvsgMatch" in x]
         compile_files = files(src, "compile_commands.json")
         cmake_policy = val(cache, "AVSG_STRIPE_POLICY")
+        prepare_policy = val(build / "prepare_build" / "CMakeCache.txt", "AVSG_STRIPE_POLICY")
         invocation = inv.read_text(errors="replace") if inv.is_file() else ""
         source_hash = tree_sha(src)
         fp = hashlib.sha256(f"{policy}|{cmake_policy}|{source_hash}|{invocation}".encode()).hexdigest()
@@ -91,6 +92,8 @@ def audit(root):
                 "build_dir": str(build),
                 "source_tree_sha256": source_hash,
                 "cmake_policy": cmake_policy,
+                "prepare_policy": prepare_policy,
+                "policy_verified": cmake_policy == prepare_policy == policy,
                 "cache_dir": val(cache, "VLLM_ASCEND_BUILD_CACHE_DIR"),
                 "cmake_home": val(cache, "CMAKE_HOME_DIRECTORY"),
                 "build_invocation_sha256": sha256(inv),
@@ -108,13 +111,13 @@ def audit(root):
     run_sets = [{x["sha256"] for x in row["run_artifacts"]} for row in built]
     kernel_sets = [frozenset(row["device_kernels"].values()) for row in built]
     return {
-        "schema": "avsg-stripe-policy-build-audit-v3",
+        "schema": "avsg-stripe-policy-build-audit-v4",
         "policies": rows,
         "built_policy_count": len(built),
         "distinct_run_hashes": len(set(valid_runs)),
         "distinct_opapi_hashes": len(set(valid_sos)),
         "complete_artifacts": len(built) == len(POLICIES)
-        and all(r["policy"] == r["cmake_policy"] for r in built)
+        and all(r["policy_verified"] for r in built)
         and all(len(runs) == 1 for runs in run_sets)
         and all(len(kernels) == 3 for kernels in kernel_sets),
         "collision_detected": any(a & b for i, a in enumerate(run_sets) for b in run_sets[:i])
@@ -136,6 +139,9 @@ def main():
             {
                 "built_policy_count": r["built_policy_count"],
                 "statuses": {x["policy"]: x["status"] for x in r["policies"]},
+                "policy_mismatches": [
+                    x["policy"] for x in r["policies"] if x["status"] == "PASS" and not x["policy_verified"]
+                ],
                 "distinct_run_hashes": r["distinct_run_hashes"],
                 "distinct_opapi_hashes": r["distinct_opapi_hashes"],
                 "complete_artifacts": r["complete_artifacts"],
@@ -145,6 +151,8 @@ def main():
             sort_keys=True,
         )
     )
+    if r["collision_detected"] or any(row["status"] == "PASS" and not row["policy_verified"] for row in r["policies"]):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
