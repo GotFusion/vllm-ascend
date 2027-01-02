@@ -804,6 +804,11 @@ void CheckHead64Handoff()
 
 void CheckQuantizedStripePolicy(RunCounts& count)
 {
+#if defined(AVSG_STRIPE_DECISION_B4)
+    constexpr Tier near64K = Tier::LongDecode;
+#else
+    constexpr Tier near64K = Tier::ScoreStripe;
+#endif
     auto mixedLengths = Uniform(4, 1, 65535);
     mixedLengths.keys.front() = 65536;
     auto ragged = Uniform(8, 1, 0);
@@ -821,8 +826,8 @@ void CheckQuantizedStripePolicy(RunCounts& count)
         {Uniform(4, 1, 65536), 8192, Tier::LongDecode},   // 8 shards per request
         {Uniform(4, 4, 65536), 8192, Tier::ScoreStripe},
         {Uniform(8, 1, 32768), 8192, Tier::ScoreStripe},  // 4 shards per request, same stripe length
-        {Uniform(4, 1, 65535), 8192, Tier::ScoreStripe},  // same aligned length, different valid keys
-        {mixedLengths, 8192, Tier::ScoreStripe},
+        {Uniform(4, 1, 65535), 8192, near64K},           // same aligned length, different valid keys
+        {mixedLengths, 8192, near64K},
         {ragged, 12288, Tier::LongDecode},                // the two 64K requests each receive six shards
         {Uniform(16, 4, 65536), 32768, Tier::ScoreStripe}, // 2 shards per request
         {Uniform(16, 4, 65536), 32768, Tier::LongDecode, Q4Mode::RetainFour},
@@ -842,6 +847,45 @@ void CheckQuantizedStripePolicy(RunCounts& count)
             CHECK(Verify(sample.shape, cfg, count).front().tier == (expectStripe ? Tier::ScoreStripe : Tier::LongDecode));
         }
     }
+}
+
+void CheckB4Cutoff(RunCounts& count)
+{
+#if !defined(AVSG_TEST_STRIPE_TOPK_MULTIPLIER)
+#if defined(AVSG_STRIPE_DECISION_B4)
+    constexpr Tier candidate = Tier::LongDecode;
+#else
+    constexpr Tier candidate = Tier::ScoreStripe;
+#endif
+    auto check = [&](const Shape& shape, Tier tier, uint32_t heads = 32, uint32_t ratio = 1, uint32_t topk = 2048,
+                     uint32_t cubes = 32) {
+        auto cfg = MakeConfig(shape, heads, ratio, topk, cubes, Q4Mode::ParallelRows);
+        cfg.stripePolicy = QuantizedStripePolicy<true>();
+        CHECK(Verify(shape, cfg, count).front().tier == tier);
+    };
+    // At 24 full stripes, each of eight Cubes gets three. One more key requires a fourth.
+    check(Uniform(4, 1, 32768), Tier::ScoreStripe);
+    check(Uniform(4, 1, 49152), Tier::ScoreStripe);
+    check(Uniform(4, 1, 49153), candidate);
+    check(Uniform(4, 1, 61440), candidate);
+    check(Uniform(4, 1, 65537), Tier::LongDecode);
+    check(Uniform(8, 1, 30720), Tier::ScoreStripe);
+    auto shortRow = Uniform(4, 1, 49153);
+    shortRow.keys.front() = 49152;
+    check(shortRow, Tier::ScoreStripe);
+    auto near = Uniform(4, 1, 65535);
+    check(near, Tier::ScoreStripe, 16);
+    check(near, Tier::ScoreStripe, 32, 4);
+    check(near, Tier::ScoreStripe, 32, 1, 4096);
+    check(Uniform(2, 1, 65535), Tier::ScoreStripe, 32, 1, 2048, 16);
+    auto padded = near;
+    padded.prefix.back()++;
+    check(padded, Tier::ScoreStripe);
+    near.Add(0, 0, 0);
+    check(near, Tier::ScoreStripe);
+#else
+    (void)count;
+#endif
 }
 
 void CheckExtendedCases(RunCounts& count)
@@ -1125,6 +1169,7 @@ int main()
         CheckSingleRowMatchLanes();
         CheckHead64Handoff();
         CheckQuantizedStripePolicy(count);
+        CheckB4Cutoff(count);
         CheckDecodeCacheHints();
         CheckExtendedCases(count);
         std::cout << "PASS: " << count.cases << " schedules (" << count.stripeCases << " ScoreStripe, "

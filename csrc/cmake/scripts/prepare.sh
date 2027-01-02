@@ -10,8 +10,12 @@
 # -----------------------------------------------------------------------------------------------------------
 
 CPU_NUM=$(($(cat /proc/cpuinfo | grep "^processor" | wc -l)*2))
+if [[ "${MAX_JOBS:-}" =~ ^[1-9][0-9]*$ ]] && (( CPU_NUM == 0 || CPU_NUM > MAX_JOBS )); then
+    CPU_NUM="$MAX_JOBS"
+fi
 JOB_NUM="-j${CPU_NUM}"
 
+avsg_policy_args=()
 while [[ $# -gt 0 ]]; do
     case $1 in
     -s)
@@ -24,6 +28,13 @@ while [[ $# -gt 0 ]]; do
         ;;
     -p)
         ASCEND_CANN_PACKAGE_PATH="$2"
+        shift 2
+        ;;
+    --avsg-stripe-policy)
+        case "$2" in
+            default|b4) avsg_policy_args=("-DAVSG_STRIPE_POLICY=$2") ;;
+            *) echo "Invalid AVSG stripe policy" >&2; exit 2 ;;
+        esac
         shift 2
         ;;
     --autogen-dir)
@@ -140,9 +151,10 @@ function set_env() {
 }
 
 function build() {
-    cd ${PATH_TO_BUILD}
-    cmake ${PATH_TO_SOURCE} \
+    cd "${PATH_TO_BUILD}" || return 1
+    cmake "${PATH_TO_SOURCE}" \
         -DBUILD_OPEN_PROJECT=${BUILD_OPEN_PROJECT} \
+        "${avsg_policy_args[@]}" \
         -DPREPARE_BUILD=ON \
         -DCUSTOM_ASCEND_CANN_PACKAGE_PATH=${ASCEND_CANN_PACKAGE_PATH} \
         -DASCEND_AUTOGEN_DIR=${ASCEND_AUTOGEN_DIR} \
@@ -164,7 +176,7 @@ function build() {
         -DCANN_3RD_LIB_PATH=${CANN_3RD_LIB_PATH} \
         -DCMAKE_BUILD_TYPE=${BUILD_TYPE} \
         -DVERSION=${VERSION} \
-        -DENABLE_OOM=${ENABLE_OOM}
+        -DENABLE_OOM=${ENABLE_OOM} || return 1
         
     make ${JOB_NUM} prepare_build
 }

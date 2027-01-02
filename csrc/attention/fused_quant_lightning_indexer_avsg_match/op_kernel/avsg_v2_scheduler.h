@@ -292,14 +292,25 @@ AVSG_SCHED_INLINE bool MakeStripes(const Config& c, Work& w)
     constexpr uint32_t profiledTopk = 2048, profiledKeys = 64U * 1024;
     constexpr uint32_t q1LdShards = 8, q4StripeShards = 2;
     const bool profiledFp8 = c.stripePolicy.useProfiledFp8Tiers && c.topk == profiledTopk;
+#if defined(AVSG_STRIPE_DECISION_B4)
+    // Only widen the measured B4 tier for a full, unpadded batch. B8 can
+    // reach the same stripe length with only four shards per request.
+    constexpr uint32_t profiledBatch = 4, profiledHeads = 32, profiledCubes = 32;
+    const bool extendQ1 = c.batch == profiledBatch && c.rows == c.batch && w.stripeCount == c.batch &&
+                          c.gSize == profiledHeads && c.aicNum == profiledCubes && c.cmpRatio == 1;
+#else
+    constexpr bool extendQ1 = false;
+#endif
     bool allQ1Ld = profiledFp8;
     bool allQ4Stripe = profiledFp8 && c.q4Mode == Q4Mode::ParallelRows;
     bool fitsStripeCutoff = true;
     for (uint32_t i = 0; i < w.stripeCount; ++i) {
         const auto& s = w.stripes[i];
-        allQ1Ld = allQ1Ld && s.rows == 1 && s.keys == profiledKeys && s.shards == q1LdShards;
-        allQ4Stripe = allQ4Stripe && s.rows == 4 && s.keys == profiledKeys && s.shards == q4StripeShards;
         const uint64_t longest = Min(uint64_t(s.keys), uint64_t(CeilDiv(s.maxShards, s.shards)) * kStripeKeys);
+        const bool ldLength = s.keys == profiledKeys ||
+                              (extendQ1 && longest >= kDefaultStripeTopkMultiplier * profiledTopk);
+        allQ1Ld = allQ1Ld && s.rows == 1 && ldLength && s.shards == q1LdShards;
+        allQ4Stripe = allQ4Stripe && s.rows == 4 && s.keys == profiledKeys && s.shards == q4StripeShards;
         fitsStripeCutoff = fitsStripeCutoff && longest <= uint64_t(c.stripePolicy.topkMultiplier) * c.topk;
         if (!fitsStripeCutoff && !allQ4Stripe) {
             return false;
