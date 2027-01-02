@@ -21,7 +21,7 @@ PY3
 overall=0
 for policy in $POLICIES; do
   case "$policy" in
-    default|relax|dynamic) ;;
+    default|relax|dynamic|force_ld|force_stripe) ;;
     *) echo "Unknown AVSG policy: $policy" >&2; exit 2 ;;
   esac
   dst="$OUT_ROOT/$policy"

@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 POLICIES = ("default", "relax", "dynamic")
+FORCED_POLICIES = ("force_ld", "force_stripe")
 
 
 def sha256(p):
@@ -51,8 +52,14 @@ def files(root, name):
 
 
 def audit(root):
+    # The diagnostic pair has its own build root. Never count a normal policy
+    # as one of the two controlled paths, or require five builds for one audit.
+    forced = any((root / name).exists() for name in FORCED_POLICIES)
+    if forced and any((root / name).exists() for name in POLICIES):
+        raise ValueError("Use separate build roots for forced and normal AVSG policies")
+    policies = FORCED_POLICIES if forced else POLICIES
     rows = []
-    for policy in POLICIES:
+    for policy in policies:
         src = root / policy
         build = src / "csrc" / "build"
         cache = build / "CMakeCache.txt"
@@ -116,7 +123,7 @@ def audit(root):
         "built_policy_count": len(built),
         "distinct_run_hashes": len(set(valid_runs)),
         "distinct_opapi_hashes": len(set(valid_sos)),
-        "complete_artifacts": len(built) == len(POLICIES)
+        "complete_artifacts": len(built) == len(policies)
         and all(r["policy_verified"] for r in built)
         and all(len(runs) == 1 for runs in run_sets)
         and all(len(kernels) == 3 for kernels in kernel_sets),

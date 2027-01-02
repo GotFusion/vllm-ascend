@@ -239,7 +239,7 @@ if (BUILD_OPEN_PROJECT)
         # Kernel options are generated in a separate CMake cache during prepare_build.
         set(_avsg_prepare_args)
         if (DEFINED AVSG_STRIPE_POLICY)
-            if (NOT AVSG_STRIPE_POLICY MATCHES "^(default|relax|dynamic)$")
+            if (NOT AVSG_STRIPE_POLICY MATCHES "^(default|relax|dynamic|force_ld|force_stripe)$")
                 message(FATAL_ERROR "Invalid AVSG_STRIPE_POLICY")
             endif ()
             set(_avsg_prepare_args --avsg-stripe-policy "${AVSG_STRIPE_POLICY}")

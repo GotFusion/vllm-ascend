@@ -32,7 +32,7 @@ while [[ $# -gt 0 ]]; do
         ;;
     --avsg-stripe-policy)
         case "$2" in
-            default|relax|dynamic) avsg_policy_args=("-DAVSG_STRIPE_POLICY=$2") ;;
+            default|relax|dynamic|force_ld|force_stripe) avsg_policy_args=("-DAVSG_STRIPE_POLICY=$2") ;;
             *) echo "Invalid AVSG stripe policy" >&2; exit 2 ;;
         esac
         shift 2
